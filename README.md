@@ -167,6 +167,14 @@ Detecta todas as misconfigurations conhecidas de Active Directory Certificate Se
 | CVE-2025-24054 | NTLM hash leak via .library-ms | HIGH | — |
 | CVE-2025-26633 | MMC bypass 0-day (Water Gamayun) | HIGH | — |
 | CVE-2025-29824 | CLFS EoP (RansomEXX Storm-2460) | CRIT | — |
+| CVE-2021-26855 | ProxyLogon (Exchange SSRF → RCE) | CRIT | Exchange Server detectado |
+| CVE-2021-34473 | ProxyShell (Exchange RCE pre-auth) | CRIT | Exchange Server detectado |
+| CVE-2023-21768 | Windows AFD Driver EoP | HIGH | Win11 22H2 (build 22621) |
+| CVE-2026-20817 | WER ALPC EoP | CRIT | — |
+| CVE-2026-50656 | RoguePlanet (Defender EoP) | CRIT | Defender engine < 1.1.26000 |
+| CVE-2026-62726 | Telephony Service UAF | HIGH | TapiSrv ativo |
+| CVE-2026-96309 | WSL Use-After-Free | HIGH | WSL habilitado |
+| CVE-2026-62799 | SMB Client Heap Overflow | HIGH | Win11 26H1 |
 
 > Todos os CVEs validam o OS build antes de alertar — sem falsos positivos em VMs sem OS real detectado.
 
@@ -301,8 +309,17 @@ PEagle.ps1
 
 ## Changelog
 
+### v2.2 (2026-11-30)
+- **CVE expandido**: 30 → 38 CVEs — integração de CVE-Exploit.md (OSCP knowledge base)
+- Novos CVEs Windows: CVE-2021-26855 (ProxyLogon), CVE-2021-34473 (ProxyShell), CVE-2023-21768 (AFD EoP Win11)
+- Novos CVEs 2026: CVE-2026-20817 (WER ALPC), CVE-2026-50656 (RoguePlanet/Defender), CVE-2026-62726 (Telephony UAF), CVE-2026-96309 (WSL UAF), CVE-2026-62799 (SMB Client Heap Overflow)
+- W-Hints aprimorados: Zerologon (nxc + impacket-secretsdump), PrintNightmare (impacket-rpcdump + python3 CVE), noPac (nxc scan), HiveNightmare (icacls + vssadmin + impacket)
+- Performance: `Find-WritablePath` removeu icacls; `$allSvcs` cache; loops sc sdshow fundidos; `netstat` uma chamada; `whoami /all` unificado
+- 10 findings de code-review corrigidos
+- **144/144 testes passando**
+
 ### v2.1 (2026-11-23)
-- **CVE expandido**: 18 → 30 CVEs detectados (2019–2026)
+- **CVE expandido**: 18 → 30 CVEs detectados (2019–2026); v2.2 expande para 38 CVEs
 - Novo CVE-2019-0708 (BlueKeep) com detecção de RDP ativo
 - CVE-2021-36934 (HiveNightmare), CVE-2021-40449 (Win32k APT MysterySnail)
 - CVE-2022-21882 (Win32k bypass), CVE-2022-30190 (Follina/MSDT)
