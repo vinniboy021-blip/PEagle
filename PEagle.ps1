@@ -59,7 +59,7 @@
     powershell -ep bypass -File PEagle.ps1 -Module Creds -OutputFormat Csv -OutputFile C:\creds.csv
 
 .NOTES
-    Versao  : 2.1
+    Versao  : 2.2
     Data    : 2026-11-30
     Requer  : PowerShell 5.1+ (PS7 recomendado)
     Privs   : Usuario comum (checks privilegiados sao pulados automaticamente)
@@ -210,7 +210,7 @@ function Find-WritablePath {
             $ref = $ace.IdentityReference
             # Converter NTAccount para SID para comparar de forma independente de locale
             $sid = try { ($ref.Translate([Security.Principal.SecurityIdentifier])).Value } catch { "" }
-            $isLowPriv = ($lowPrivSids -contains $sid) -or ($ref -match "Users|Everyone|Authenticated Users|BUILTIN\\Users|Usuários|Todos|Authentifizierte")
+            $isLowPriv = ($lowPrivSids -contains $sid) -or ($ref -match "^(Everyone|BUILTIN\\\\Users|BUILTIN\\\\Authenticated Users|NT AUTHORITY\\\\Authenticated Users|Todos|Usuários|Authentifizierte Benutzer)$")
             if ($isLowPriv -and $ace.FileSystemRights -match "Write|FullControl|Modify") { return $true }
         }
     } catch {}
@@ -691,7 +691,9 @@ function Invoke-NetworkChecks {
 function Invoke-ServicesChecks {
     W-Sec "SERVICOS, TASKS E BINARIOS"
 
-    $allSvcs = @(Get-CimInstance Win32_Service -ErrorAction SilentlyContinue)
+    $allSvcs = @()
+    try { $allSvcs = @(Get-CimInstance Win32_Service -ErrorAction Stop) }
+    catch { W-Info "Win32_Service WMI inacessivel — checks de servicos ignorados: $_"; return }
 
     W-Sub "Servicos — Unquoted Service Path"
     try {
@@ -1245,7 +1247,7 @@ function Invoke-CredsChecks {
         try {
             $acl = Get-Acl $key -ErrorAction Stop
             foreach ($rule in $acl.Access) {
-                if ($rule.IdentityReference -match "Users|Everyone|Authenticated|$env:USERNAME" -and
+                if ($rule.IdentityReference -match "Users|Everyone|Authenticated|$([regex]::Escape($env:USERNAME))" -and
                     $rule.RegistryRights     -match "FullControl|SetValue|CreateSubKey|WriteKey") {
                     W-High "Registro gravavel: $key | $($rule.IdentityReference) -> $($rule.RegistryRights)"
                 }
@@ -1410,11 +1412,7 @@ function Invoke-ADCSChecks {
 
     W-Sub "ESC15 — szOID_APPLICATION_CERT_POLICIES com EKU privilegiado"
     try {
-        $tplContainer = [ADSI]"LDAP://CN=Certificate Templates,CN=Public Key Services,CN=Services,$configNC"
-        $s = New-Object System.DirectoryServices.DirectorySearcher $tplContainer
-        $s.Filter = "(objectClass=pKICertificateTemplate)"
-        $s.PropertiesToLoad.AddRange(@("name","msPKI-RA-Application-Policies","pKIExtendedKeyUsage"))
-        $s.FindAll() | ForEach-Object {
+        $templates | ForEach-Object {
             $tName = $_.Properties["name"][0]
             $raApp = $_.Properties["msPKI-RA-Application-Policies"]
             $eku   = $_.Properties["pKIExtendedKeyUsage"]
@@ -1993,8 +1991,10 @@ function Invoke-CVEChecks {
     # SMBGhost: somente Win10 1903/1909 (builds 18362/18363) — NAO afeta outros builds
     if ($buildKnown -and $osBuild -in @(18362,18363) -and -not $hkSet.Contains("KB4551762")) {
         W-Crit "CVE-2020-0796 (SMBGhost) — Build $osBuild sem KB4551762 — RCE pre-auth via SMBv3 compressao"
-        W-Hint "nmap -p445 --script smb-vuln-ms17-010  |  python3 CVE-2020-0796.py <target>"
-    } elseif ($buildKnown -and $osBuild -notin @(18362,18363)) {
+        W-Hint "nmap -p445 --script smb-vuln-cve2020-0796  |  python3 CVE-2020-0796.py <alvo>"
+    } elseif ($buildKnown -and $osBuild -in @(18362,18363)) {
+        W-Ok "CVE-2020-0796 (SMBGhost): build $osBuild patchado (KB4551762 presente)"
+    } elseif ($buildKnown) {
         W-Ok "CVE-2020-0796 (SMBGhost): build $osBuild nao afetado"
     }
     # Zerologon: afeta todos os DCs com Windows Server 2008-2019
@@ -2059,7 +2059,9 @@ function Invoke-CVEChecks {
     # CVE-2021-34473 (ProxyShell — Exchange RCE pre-auth): ago/2021
     $exchPaths = @(
         "$env:ProgramFiles\Microsoft\Exchange Server\V15\Bin\MSExchangeTransport.exe",
-        "${env:ProgramFiles(x86)}\Microsoft\Exchange Server\V15\Bin\MSExchangeTransport.exe"
+        "${env:ProgramFiles(x86)}\Microsoft\Exchange Server\V15\Bin\MSExchangeTransport.exe",
+        "$env:ProgramFiles\Microsoft\Exchange Server\V14\Bin\MSExchangeTransport.exe",
+        "${env:ProgramFiles(x86)}\Microsoft\Exchange Server\V14\Bin\MSExchangeTransport.exe"
     ) | Where-Object { Test-Path $_ }
     if ($exchPaths) {
         if ($buildKnown -and -not $hkSet.Contains("KB5000871") -and -not $hkSet.Contains("KB4602917")) {
@@ -2181,8 +2183,8 @@ function Invoke-CVEChecks {
     # ── 2026 ─────────────────────────────────────────────────────────────────
     W-Sub "2026 — WER ALPC / Defender / Telephony / WSL / SMB"
     # CVE-2026-20817 (WER ALPC EoP): jan/2026
-    if ($buildKnown -and -not $hkSet.Contains("KB5049981") -and -not $hkSet.Contains("KB5049993")) {
-        W-Crit "CVE-2026-20817 (WER ALPC EoP) — KB5049981 ausente — LPE via mensagens ALPC maliciosas ao servico WER"
+    if ($buildKnown -and $osBuild -ge 19041 -and -not $hkSet.Contains("KB5049981") -and -not $hkSet.Contains("KB5049993") -and -not $hkSet.Contains("KB5050009")) {
+        W-Crit "CVE-2026-20817 (WER ALPC EoP) — build $osBuild sem patch jan/2026 — LPE via mensagens ALPC maliciosas ao servico WER"
         W-Hint ".\CVE-2026-20817.exe  ;  whoami # NT AUTHORITY\SYSTEM"
     }
     # CVE-2026-50656 (RoguePlanet — Defender EoP): mai/2026 — verifica versao do engine
@@ -2267,7 +2269,7 @@ Write-Host ""
 $barTotal = [math]::Max($totalFindings, 1)
 $cBar = [math]::Round(($script:CountCrit / $barTotal) * 30)
 $hBar = [math]::Round(($script:CountHigh / $barTotal) * 30)
-$mBar = $barTotal - $cBar - $hBar
+$mBar = [math]::Max(30 - $cBar - $hBar, 0)
 Write-Host ("  {0,-10} {1,3}   {2}" -f "CRITICAL:",$script:CountCrit,("*" * $cBar)) -ForegroundColor Red
 Write-Host ("  {0,-10} {1,3}   {2}" -f "HIGH:",    $script:CountHigh,("*" * $hBar)) -ForegroundColor Yellow
 Write-Host ("  {0,-10} {1,3}   {2}" -f "MEDIUM:",  $script:CountMed, ("*" * [math]::Max($mBar,0))) -ForegroundColor Magenta
