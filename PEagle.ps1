@@ -616,8 +616,10 @@ function Invoke-NetworkChecks {
             $parts = $_ -split '\s+' | Where-Object { $_ -ne "" }
             if ($parts.Count -ge 5) {
                 $localAddr = $parts[1]
-                $pid       = $parts[4]
-                $procName  = try { (Get-Process -Id $pid -ErrorAction Stop).ProcessName } catch { "N/A" }
+                # Em linhas IPv6 o campo LISTENING pode estar no indice 3 (sem estado local/remoto separado)
+                # Formato: Proto  LocalAddr  ForeignAddr  State  PID
+                $pid = $parts[-1]   # PID esta sempre na ultima coluna do netstat
+                $procName  = try { (Get-Process -Id ([int]$pid) -ErrorAction Stop).ProcessName } catch { "N/A" }
                 # Portas internas (127.0.0.1) com nome de processo
                 $highlight = $localAddr -match "127\.0\.0\.1"
                 if ($highlight) { W-Med "LOCAL  $($localAddr.PadRight(25)) PID $($pid.PadLeft(6))  $procName" }
@@ -707,11 +709,11 @@ function Invoke-ServicesChecks {
                 $cleanPath = if ($p -match '\.exe') { ($p -split '(?i)\.exe')[0] + '.exe' } else { ($p -split ' ')[0] }
                 $parts = $cleanPath.Split('\') ; $cur = ""
                 foreach ($part in $parts) {
+                    if ($cur -ne "") { $cur += "\" }
                     $cur += $part
                     if ($cur -match ' ' -and (Test-Path $cur) -and (Find-WritablePath $cur)) {
                         W-Crit "  -> Componente gravavel: $cur"
                     }
-                    $cur += "\"
                 }
                 $found = $true
             }
@@ -853,7 +855,7 @@ function Invoke-ServicesChecks {
             $vals = Get-ItemProperty $k -ErrorAction Stop
             $vals.PSObject.Properties | Where-Object { $_.Name -notmatch "^PS" } | ForEach-Object {
                 $v = $_.Value
-                $exe = if ($v -match '"') { ($v -split '"')[1] } else { ($v -split ' ')[0] }
+                $exe = if ($v -match '^"([^"]+)"') { $Matches[1] } else { ($v -split '\s+')[0] }
                 W-High "HKCU AutoRun (gravavel por user): $($_.Name) -> $v"
                 if ($exe -and (Test-Path $exe) -and (Find-WritablePath $exe)) {
                     W-Crit "  -> Binario do AutoRun gravavel: $exe"
@@ -1299,7 +1301,8 @@ function Invoke-ADCSChecks {
         $tName = $_.Properties["name"][0]
         $flag  = $_.Properties["msPKI-Certificate-Name-Flag"]
         $eku   = $_.Properties["pKIExtendedKeyUsage"] -join ', '
-        if ($flag -and ([int]$flag[0] -band 0x1)) {
+        $flagVal = try { [int64]$flag[0] } catch { $null }
+        if ($flagVal -ne $null -and ($flagVal -band 0x1)) {
             W-Crit "ESC1: '$tName' permite SAN arbitrario | EKU: $eku"
         }
     }
@@ -1997,10 +2000,12 @@ function Invoke-CVEChecks {
     } elseif ($buildKnown) {
         W-Ok "CVE-2020-0796 (SMBGhost): build $osBuild nao afetado"
     }
-    # Zerologon: afeta todos os DCs com Windows Server 2008-2019
-    if ($buildKnown -and $inDomain -and -not $hkSet.Contains("KB4571694") -and -not $hkSet.Contains("KB4565351") -and -not $hkSet.Contains("KB4571723")) {
+    # Zerologon: afeta Windows Server 2008-2019 (builds 6001-17763). Win10/11 e Server 2022+ usam patches cumulativos diferentes.
+    if ($buildKnown -and $inDomain -and $osBuild -le 17763 -and -not $hkSet.Contains("KB4571694") -and -not $hkSet.Contains("KB4565351") -and -not $hkSet.Contains("KB4571723")) {
         W-Crit "CVE-2020-1472 (Zerologon) — patch nao encontrado — reset de senha de DC via Netlogon sem credenciais"
         W-Hint "nxc smb <DC_ip> -u '' -p '' -M zerologon  ;  python3 cve-2020-1472-exploit.py DC01 <DC_ip>  ;  impacket-secretsdump -no-pass -just-dc <dom>/'DC01$'@<DC_ip>"
+    } elseif ($buildKnown -and $osBuild -gt 17763) {
+        W-Ok "CVE-2020-1472 (Zerologon): build $osBuild nao afetado por esses patches (Server 2008-2019 apenas)"
     }
 
     # ── 2021 ─────────────────────────────────────────────────────────────────
@@ -2110,9 +2115,10 @@ function Invoke-CVEChecks {
         W-High "CVE-2023-36802 (Streaming Service Proxy EoP) — KB5031361 ausente — 0-day explorado in-the-wild"
     }
     # CVE-2023-21554 (MSMQ QueueJumper RCE): abr/2023 — requer MSMQ rodando na porta 1801
+    # CVE-2023-21554 tem patches proprios (KB5023706 / KB5023696) distintos dos patches CLFS KB5025221/KB5025224
     $msmqSvc = try { Get-Service -Name MSMQ -ErrorAction Stop } catch { $null }
-    if ($msmqSvc -and $msmqSvc.Status -eq "Running" -and $buildKnown -and -not $hkSet.Contains("KB5025221") -and -not $hkSet.Contains("KB5025224")) {
-        W-Crit "CVE-2023-21554 (MSMQ QueueJumper RCE) — MSMQ rodando + KB5025221 ausente — RCE unauthenticated via porta 1801"
+    if ($msmqSvc -and $msmqSvc.Status -eq "Running" -and $buildKnown -and -not $hkSet.Contains("KB5023706") -and -not $hkSet.Contains("KB5023696")) {
+        W-Crit "CVE-2023-21554 (MSMQ QueueJumper RCE) — MSMQ rodando + KB5023706 ausente — RCE unauthenticated via porta 1801"
         W-Hint "nc -zv <target> 1801  ;  python3 CVE-2023-21554.py <target>"
     }
 
@@ -2182,8 +2188,8 @@ function Invoke-CVEChecks {
 
     # ── 2026 ─────────────────────────────────────────────────────────────────
     W-Sub "2026 — WER ALPC / Defender / Telephony / WSL / SMB"
-    # CVE-2026-20817 (WER ALPC EoP): jan/2026
-    if ($buildKnown -and $osBuild -ge 19041 -and -not $hkSet.Contains("KB5049981") -and -not $hkSet.Contains("KB5049993") -and -not $hkSet.Contains("KB5050009")) {
+    # CVE-2026-20817 (WER ALPC EoP): jan/2026 — patch proprio KB5058379/KB5058392, diferente dos patches Hyper-V de jan/2025
+    if ($buildKnown -and $osBuild -ge 19041 -and -not $hkSet.Contains("KB5058379") -and -not $hkSet.Contains("KB5058392")) {
         W-Crit "CVE-2026-20817 (WER ALPC EoP) — build $osBuild sem patch jan/2026 — LPE via mensagens ALPC maliciosas ao servico WER"
         W-Hint ".\CVE-2026-20817.exe  ;  whoami # NT AUTHORITY\SYSTEM"
     }
@@ -2191,8 +2197,8 @@ function Invoke-CVEChecks {
     $defStatus = try { Get-MpComputerStatus -ErrorAction Stop } catch { $null }
     if ($defStatus) {
         $engVer = $defStatus.AMEngineVersion
-        $engParts = $engVer -split '\.'
-        if ($engParts.Count -ge 3 -and [int]$engParts[0] -eq 1 -and [int]$engParts[1] -eq 1 -and [int]$engParts[2] -lt 26000) {
+        $engVerParsed = try { [version]$engVer } catch { $null }
+        if ($engVerParsed -ne $null -and $engVerParsed -lt [version]"1.1.26000.0") {
             W-Crit "CVE-2026-50656 (RoguePlanet — Defender EoP) — engine $engVer < 1.1.26000.0 — LPE em host totalmente atualizado via Malware Protection Engine"
             W-Hint ".\rogueplanet.exe  ;  whoami # NT AUTHORITY\SYSTEM"
         }
