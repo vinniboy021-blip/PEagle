@@ -77,7 +77,66 @@ param(
 Set-StrictMode -Off
 $ErrorActionPreference = "SilentlyContinue"
 
-if ($OutputFile -ne "" -and $OutputFormat -eq "Text") { Start-Transcript -Path $OutputFile -Force | Out-Null }
+# Valida OutputFile: rejeita UNC paths e symlinks — evita exfiltracao de credenciais e sobrescrita de arquivos via symlink
+function Assert-SafeOutputPath {
+    param([string]$Path)
+    if ($Path -eq "") { return }
+    # Bloquear UNC paths (\\server\share)
+    if ($Path -match '^\\\\') {
+        Write-Warning "PEagle: -OutputFile nao pode ser um UNC path (risco de exfiltracao). Abortando."
+        exit 1
+    }
+    # Bloquear symlinks pre-existentes
+    $item = Get-Item $Path -ErrorAction SilentlyContinue
+    if ($item -and $item.LinkType) {
+        Write-Warning "PEagle: -OutputFile aponta para um link ($($item.LinkType)). Abortando."
+        exit 1
+    }
+    # Garantir que o diretorio pai existe e nao e UNC
+    $parent = Split-Path $Path -Parent
+    if ($parent -match '^\\\\') {
+        Write-Warning "PEagle: diretorio pai de -OutputFile e um UNC path. Abortando."
+        exit 1
+    }
+}
+
+function Set-RestrictiveAcl {
+    param([string]$Path)
+    try {
+        $acl  = New-Object System.Security.AccessControl.FileSecurity
+        $acl.SetAccessRuleProtection($true, $false)   # remove heranca
+        $rule = New-Object System.Security.AccessControl.FileSystemAccessRule(
+            [System.Security.Principal.WindowsIdentity]::GetCurrent().Name,
+            "FullControl", "Allow")
+        $acl.AddAccessRule($rule)
+        Set-Acl -Path $Path -AclObject $acl -ErrorAction Stop
+    } catch {}
+}
+
+if ($OutputFile -ne "") {
+    Assert-SafeOutputPath $OutputFile
+    if ($OutputFormat -eq "Text") {
+        Start-Transcript -Path $OutputFile | Out-Null
+        Set-RestrictiveAcl $OutputFile
+    }
+}
+
+# Detectar ScriptBlock Logging antecipadamente para mascarar credenciais na saida
+$script:SBLActive = $false
+try {
+    $sblVal = (Get-ItemProperty "HKLM:\SOFTWARE\Policies\Microsoft\Windows\PowerShell\ScriptBlockLogging" -Name "EnableScriptBlockLogging" -ErrorAction Stop).EnableScriptBlockLogging
+    $script:SBLActive = ($sblVal -eq 1)
+} catch {}
+
+# Mascara valores sensiveis quando ScriptBlock Logging esta ativo — impede que senhas
+# apareçam em Event ID 4104 que e acessivel por administradores de SIEM/DFIR
+function Protect-SensitiveValue {
+    param([string]$Value)
+    if ($script:SBLActive -and $Value -match "(?i)(password|passwd|pwd|secret|token|key|credential)\s*=\s*\S|^[A-Za-z0-9+/]{20,}={0,2}$") {
+        return ($Value -replace '(?i)(password|passwd|pwd|secret|token|key|credential)\s*=\s*\S+', '$1=***REDACTED***') -replace '(?<=[=:\s])[A-Za-z0-9+/]{20,}={0,2}', '***REDACTED***'
+    }
+    return $Value
+}
 
 # Contadores globais para resumo executivo
 $script:CountCrit = 0
@@ -181,35 +240,45 @@ function W-Crit {
     param([string]$msg)
     $script:CountCrit++
     $script:Findings.Add(@{ Severity="CRITICAL"; Section=$script:_CurrSec; Check=$script:_CurrSub; Message=$msg; Timestamp=$script:_SubTimestamp })
-    Write-Host ("  [CRIT] {0}" -f $msg) -ForegroundColor Red
+    Write-Host ("  [CRIT] {0}" -f (Protect-SensitiveValue $msg)) -ForegroundColor Red
 }
 function W-High {
     param([string]$msg)
     $script:CountHigh++
     $script:Findings.Add(@{ Severity="HIGH"; Section=$script:_CurrSec; Check=$script:_CurrSub; Message=$msg; Timestamp=$script:_SubTimestamp })
-    Write-Host ("  [HIGH] {0}" -f $msg) -ForegroundColor Yellow
+    Write-Host ("  [HIGH] {0}" -f (Protect-SensitiveValue $msg)) -ForegroundColor Yellow
 }
 function W-Med {
     param([string]$msg)
     $script:CountMed++
     $script:Findings.Add(@{ Severity="MEDIUM"; Section=$script:_CurrSec; Check=$script:_CurrSub; Message=$msg; Timestamp=$script:_SubTimestamp })
-    Write-Host ("  [ MED] {0}" -f $msg) -ForegroundColor Magenta
+    Write-Host ("  [ MED] {0}" -f (Protect-SensitiveValue $msg)) -ForegroundColor Magenta
 }
 function W-Ok   { param([string]$msg) Write-Host ("  [  OK] {0}" -f $msg) -ForegroundColor DarkGreen }
 function W-Info { param([string]$msg) Write-Host ("  [INFO] {0}" -f $msg) -ForegroundColor Gray }
-function W-Data { param([string]$msg) $t = if ($msg.Length -gt 120) { $msg.Substring(0,117) + "..." } else { $msg }; Write-Host ("         {0}" -f $t) -ForegroundColor DarkGray }
+function W-Data {
+    param([string]$msg)
+    $safe = Protect-SensitiveValue $msg
+    $t    = if ($safe.Length -gt 120) { $safe.Substring(0,117) + "..." } else { $safe }
+    Write-Host ("         {0}" -f $t) -ForegroundColor DarkGray
+}
 function W-Hint { param([string]$msg) Write-Host ("         >> {0}" -f $msg) -ForegroundColor DarkRed }
 
 function Find-WritablePath {
     param([string]$Path)
     if (-not (Test-Path $Path)) { return $false }
-    # Verificacao real de escrita: tenta criar arquivo temporario (detecta DENY rules que ACL nao mostra)
     $isDir = (Get-Item $Path -ErrorAction SilentlyContinue) -is [System.IO.DirectoryInfo]
     if ($isDir) {
-        $tmp = Join-Path $Path ("._peagle_" + [System.IO.Path]::GetRandomFileName())
+        # Nome completamente aleatorio sem prefixo fixo — evita IoC detectavel por EDR
+        $tmpName = [System.IO.Path]::GetRandomFileName() + [System.IO.Path]::GetRandomFileName()
+        $tmp     = Join-Path $Path $tmpName
         try {
-            [System.IO.File]::WriteAllText($tmp, "")
-            Remove-Item $tmp -Force -ErrorAction SilentlyContinue
+            # FileMode::CreateNew falha se o arquivo ja existir (evita TOCTOU via race de criacao)
+            $fs = [System.IO.File]::Open($tmp, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+            $fs.Close()
+            # Verificar que o arquivo criado nao e um symlink antes de deletar (evita TOCTOU na delecao)
+            $created = Get-Item $tmp -ErrorAction SilentlyContinue
+            if ($created -and -not $created.LinkType) { Remove-Item $tmp -Force -ErrorAction SilentlyContinue }
             return $true
         } catch { return $false }
     } else {
@@ -532,7 +601,7 @@ function Invoke-SystemChecks {
         $sbl = (Get-ItemProperty "HKLM:\SOFTWARE\Policies\Microsoft\Windows\PowerShell\ScriptBlockLogging" -Name "EnableScriptBlockLogging").EnableScriptBlockLogging
         if ($sbl -eq 1) {
             W-Med "ScriptBlock Logging ativo — comandos PS sendo logados em Event ID 4104"
-            W-Med "OPSEC: a execucao DESTA ferramenta esta sendo gravada nos logs do sistema (Event ID 4104)"
+            W-Med "OPSEC: execucao DESTA ferramenta gravada nos logs (Event ID 4104) — valores sensiveis mascarados na saida"
         } else { W-Ok "ScriptBlock Logging desabilitado" }
         # ETW — Microsoft-Windows-PowerShell provider (captura mesmo sem GPO de ScriptBlock Logging)
         try {
@@ -2460,11 +2529,17 @@ if ($OutputFormat -eq "Json" -or $OutputFormat -eq "Csv") {
     }
     if ($OutputFormat -eq "Json") {
         $json = $data | ConvertTo-Json -Depth 3
-        if ($OutputFile -ne "") { $json | Out-File -FilePath $OutputFile -Encoding UTF8; Write-Host "  JSON: $OutputFile" -ForegroundColor Green }
-        else                    { $json }
+        if ($OutputFile -ne "") {
+            $json | Out-File -FilePath $OutputFile -Encoding UTF8
+            Set-RestrictiveAcl $OutputFile
+            Write-Host "  JSON: $OutputFile" -ForegroundColor Green
+        } else { $json }
     } elseif ($OutputFormat -eq "Csv") {
-        if ($OutputFile -ne "") { $data | Export-Csv -Path $OutputFile -NoTypeInformation -Encoding UTF8; Write-Host "  CSV: $OutputFile" -ForegroundColor Green }
-        else                    { $data | ConvertTo-Csv -NoTypeInformation }
+        if ($OutputFile -ne "") {
+            $data | Export-Csv -Path $OutputFile -NoTypeInformation -Encoding UTF8
+            Set-RestrictiveAcl $OutputFile
+            Write-Host "  CSV: $OutputFile" -ForegroundColor Green
+        } else { $data | ConvertTo-Csv -NoTypeInformation }
     }
 } elseif ($OutputFile -ne "") {
     try { Stop-Transcript | Out-Null } catch {}
