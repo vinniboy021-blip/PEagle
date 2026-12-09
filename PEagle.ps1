@@ -1,6 +1,6 @@
 ﻿<#
 .SYNOPSIS
-    PEagle v2.2 — Enumeracao completa de Windows para Privilege Escalation
+    PEagle v2.5 — Enumeracao completa de Windows para Privilege Escalation
     Autossuficiente: zero dependencias externas. Apenas PowerShell 5.1+.
 
 .DESCRIPTION
@@ -59,8 +59,8 @@
     powershell -ep bypass -File PEagle.ps1 -Module Creds -OutputFormat Csv -OutputFile C:\creds.csv
 
 .NOTES
-    Versao  : 2.2
-    Data    : 2026-11-30
+    Versao  : 2.5
+    Data    : 2026-12-09
     Requer  : PowerShell 5.1+ (PS7 recomendado)
     Privs   : Usuario comum (checks privilegiados sao pulados automaticamente)
     Lab     : docker run --rm peagle-lab  (144 testes, 0 falhas)
@@ -146,18 +146,19 @@ $script:CountMed  = 0
 $script:Findings    = [System.Collections.Generic.List[hashtable]]::new()
 
 # Cache global de Win32_OperatingSystem, Win32_ComputerSystem e HotFixes — evita chamadas repetidas
-$script:_OsInfo    = $null
-$script:_CsInfo    = $null
-$script:_HotFixes  = $null
-$script:_HkSet     = $null
+$script:_OsInfo      = $null
+$script:_CsInfo      = $null
+$script:_HotFixObjs  = $null   # objetos completos (ID + Description + InstalledOn)
+$script:_HkSet       = $null   # HashSet de IDs para O(1) lookup
 try { $script:_OsInfo = Get-CimInstance Win32_OperatingSystem -ErrorAction Stop } catch {}
 try { $script:_CsInfo = Get-CimInstance Win32_ComputerSystem  -ErrorAction Stop } catch {}
 try {
-    $script:_HotFixes = @((Get-HotFix -ErrorAction Stop).HotFixID | Where-Object { $_ })
-    $script:_HkSet    = [System.Collections.Generic.HashSet[string]]::new([string[]]$script:_HotFixes, [System.StringComparer]::OrdinalIgnoreCase)
+    $script:_HotFixObjs = @(Get-HotFix -ErrorAction Stop)
+    $ids = @($script:_HotFixObjs | ForEach-Object { $_.HotFixID } | Where-Object { $_ })
+    $script:_HkSet = [System.Collections.Generic.HashSet[string]]::new([string[]]$ids, [System.StringComparer]::OrdinalIgnoreCase)
 } catch {
-    $script:_HotFixes = @()
-    $script:_HkSet    = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    $script:_HotFixObjs = @()
+    $script:_HkSet      = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
 }
 $script:_CurrSec    = ""
 $script:_CurrSub    = ""
@@ -179,7 +180,7 @@ function W-Banner {
     Write-Host "       | |   | |____  / ____ \| |__| |/ /    " -ForegroundColor Yellow
     Write-Host "       |_|   |______||_/    \_\______/_/     " -ForegroundColor Red
     Write-Host "                                             " -ForegroundColor DarkCyan
-    Write-Host ("  {0,-$W}" -f "  PEagle v2.2  |  Windows Privilege Escalation Enumeration") -ForegroundColor Cyan
+    Write-Host ("  {0,-$W}" -f "  PEagle v2.5  |  Windows Privilege Escalation Enumeration") -ForegroundColor Cyan
     Write-Host "  $line" -ForegroundColor DarkCyan
     Write-Host ""
 
@@ -389,15 +390,14 @@ function Invoke-SystemChecks {
 
     W-Sub "Hotfixes instalados (ultimos 15)"
     try {
-        $allHf = if ($script:_HotFixes -ne $null) { @(Get-HotFix -ErrorAction SilentlyContinue) } else { @(Get-HotFix -ErrorAction Stop) }
+        $allHf = if ($script:_HotFixObjs.Count -gt 0) { $script:_HotFixObjs } else { @(Get-HotFix -ErrorAction Stop) }
         $hf    = $allHf | Sort-Object { try { [datetime]$_.InstalledOn } catch { [datetime]::MinValue } } -Descending | Select-Object -First 15
         $hf | ForEach-Object { W-Data "$($_.HotFixID)  $($_.Description)  $($_.InstalledOn)" }
 
-        # HiveNightmare — busca no conjunto COMPLETO de KBs, nao apenas nos 15 recentes
+        # HiveNightmare — busca no conjunto COMPLETO de KBs via HashSet (O(1))
         if ($null -ne $os -and [int]$os.BuildNumber -ge 19041) {
-            $hkSetLocal = $script:_HkSet
-            $kbHive = -not ($hkSetLocal.Contains("KB5004605") -or $hkSetLocal.Contains("KB5003791") -or $hkSetLocal.Contains("KB5004946") -or $hkSetLocal.Contains("KB5004237"))
-            if ($kbHive) {
+            $hk = $script:_HkSet
+            if (-not ($hk.Contains("KB5004605") -or $hk.Contains("KB5003791") -or $hk.Contains("KB5004946") -or $hk.Contains("KB5004237"))) {
                 W-High "HiveNightmare (CVE-2021-36934): patch nao detectado — SAM/SYSTEM podem estar legiveis via VSS"
             }
         }
@@ -831,6 +831,28 @@ function Invoke-NetworkChecks {
             W-Ok "Sem regras de firewall excessivamente permissivas detectadas"
         }
     } catch { W-Info "Erro firewall: $_" }
+
+    W-Sub "LLMNR / NBT-NS / mDNS — vetores de relay NTLM"
+    try {
+        # LLMNR: desabilitado via GPO quando EnableMulticast=0
+        $llmnr = (Get-ItemProperty "HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\DNSClient" -Name "EnableMulticast" -ErrorAction Stop).EnableMulticast
+        if ($llmnr -eq 0) { W-Ok "LLMNR desabilitado (EnableMulticast=0)" }
+        else               { W-High "LLMNR ATIVO — Responder captura hashes NTLM na rede local" }
+    } catch { W-High "LLMNR: politica nao definida (habilitado por default) — Responder captura hashes NTLM na rede local" }
+
+    try {
+        # NBT-NS: NodeType 2=P-node(sem broadcast), 8=H-node — valores diferentes de 2 mantem NBT-NS ativo
+        $nbt = (Get-ItemProperty "HKLM:\SYSTEM\CurrentControlSet\Services\NetBT\Parameters" -Name "NodeType" -ErrorAction Stop).NodeType
+        if ($nbt -eq 2) { W-Ok "NBT-NS desabilitado (NodeType=P-node)" }
+        else             { W-High "NBT-NS ATIVO (NodeType=$nbt) — Responder captura hashes NTLM" }
+    } catch { W-High "NBT-NS: NodeType nao definido (habilitado por default) — Responder captura hashes NTLM" }
+
+    try {
+        # mDNS: desabilitado via EnableMDNS=0 (Windows 10 1709+)
+        $mdns = (Get-ItemProperty "HKLM:\SYSTEM\CurrentControlSet\Services\Dnscache\Parameters" -Name "EnableMDNS" -ErrorAction Stop).EnableMDNS
+        if ($mdns -eq 0) { W-Ok "mDNS desabilitado" }
+        else               { W-Med "mDNS ATIVO — possivel vetor de envenenamento de resolucao local" }
+    } catch { W-Med "mDNS: nao definido (habilitado por default em Win10 1709+)" }
 
     W-Sub "Adaptadores wireless — perfis salvos (senhas)"
     Invoke-WiFiScan
@@ -2036,20 +2058,32 @@ function Invoke-ModernChecks {
 
     W-Sub "Token — privileges perigosos"
     $privs = @(
-        @{ N="SeImpersonatePrivilege";      S="CRIT"; D="Potato attacks → SYSTEM (PrintSpoofer, GodPotato)" },
-        @{ N="SeDebugPrivilege";             S="CRIT"; D="dump LSASS, injecao em processos SYSTEM" },
-        @{ N="SeBackupPrivilege";            S="CRIT"; D="dump SAM/SYSTEM/NTDS.dit sem ser admin" },
-        @{ N="SeRestorePrivilege";           S="CRIT"; D="sobrescrever qualquer arquivo do sistema" },
-        @{ N="SeLoadDriverPrivilege";        S="CRIT"; D="carregar driver malicioso → kernel" },
-        @{ N="SeCreateTokenPrivilege";       S="CRIT"; D="criar token com qualquer privilegio" },
-        @{ N="SeTcbPrivilege";               S="CRIT"; D="equivalente a SYSTEM" },
-        @{ N="SeTakeOwnershipPrivilege";     S="HIGH"; D="tomar posse de arquivos do sistema" },
-        @{ N="SeAssignPrimaryTokenPrivilege"; S="HIGH"; D="similar a SeImpersonatePrivilege" },
-        @{ N="SeRelabelPrivilege";           S="HIGH"; D="modificar labels de integridade" },
-        @{ N="SeEnableDelegationPrivilege";  S="HIGH"; D="configurar delegacao Kerberos irrestrita" },
-        @{ N="SeManageVolumePrivilege";      S="HIGH"; D="modificar volumes diretamente (bypass permissions)" }
+        @{ N="SeImpersonatePrivilege";       S="CRIT"; D="Potato attacks → SYSTEM (PrintSpoofer, GodPotato)";
+           H="PrintSpoofer.exe -i -c cmd  |  GodPotato.exe -cmd 'cmd /c whoami'" },
+        @{ N="SeDebugPrivilege";             S="CRIT"; D="dump LSASS, injecao em processos SYSTEM";
+           H=".\mimikatz.exe 'privilege::debug' 'sekurlsa::logonpasswords' exit  |  .\procdump.exe -ma lsass.exe lsass.dmp" },
+        @{ N="SeBackupPrivilege";            S="CRIT"; D="dump SAM/SYSTEM/NTDS.dit sem ser admin";
+           H="reg save HKLM\SAM sam.hive & reg save HKLM\SYSTEM sys.hive  |  robocopy /b C:\Windows\NTDS . ntds.dit" },
+        @{ N="SeRestorePrivilege";           S="CRIT"; D="sobrescrever qualquer arquivo do sistema";
+           H="Sobrescrever binario de servico: copy /y payload.exe C:\Windows\System32\<svc>.exe" },
+        @{ N="SeLoadDriverPrivilege";        S="CRIT"; D="carregar driver malicioso → kernel";
+           H=".\eoploaddriver.exe System\CurrentControlSet\<nome> C:\payload.sys  |  Capcom.sys EoP" },
+        @{ N="SeCreateTokenPrivilege";       S="CRIT"; D="criar token com qualquer privilegio";
+           H=".\CreateToken.exe  (token com SE_PRIVILEGE_ENABLED para SYSTEM)" },
+        @{ N="SeTcbPrivilege";               S="CRIT"; D="equivalente a SYSTEM";
+           H="LsaLogonUser com SE_TCB_PRIVILEGE — criar logon session com SID SYSTEM" },
+        @{ N="SeTakeOwnershipPrivilege";     S="HIGH"; D="tomar posse de arquivos do sistema";
+           H="takeown /f C:\Windows\System32\<alvo>.exe & icacls ... /grant %username%:F" },
+        @{ N="SeAssignPrimaryTokenPrivilege"; S="HIGH"; D="similar a SeImpersonatePrivilege";
+           H="Combinado com SeIncreaseQuotaPrivilege: CreateProcessAsUser para escalar" },
+        @{ N="SeRelabelPrivilege";           S="HIGH"; D="modificar labels de integridade";
+           H="Rebaixar label de High para Low e sobrescrever objetos protegidos" },
+        @{ N="SeEnableDelegationPrivilege";  S="HIGH"; D="configurar delegacao Kerberos irrestrita";
+           H="Set-ADComputer -TrustedForDelegation \$true — requer conta no dominio" },
+        @{ N="SeManageVolumePrivilege";      S="HIGH"; D="modificar volumes diretamente (bypass permissions)";
+           H="Acesso direto ao volume via CreateFile \\.\C: — ler qualquer setor do disco" }
     )
-    # whoami /priv isolado — evita match acidental em campos de grupo/claim do /all
+    # Executar whoami uma unica vez — resultados usados tambem em W-Sub "Tokens de acesso" abaixo
     $whoamiPriv = whoami /priv 2>&1
     $whoamiAll  = whoami /all  2>&1
     foreach ($p in $privs) {
@@ -2057,6 +2091,7 @@ function Invoke-ModernChecks {
         if ($line -and $line -match "Enabled") {
             if ($p.S -eq "CRIT") { W-Crit "$($p.N) ATIVO — $($p.D)" }
             else                  { W-High "$($p.N) ATIVO — $($p.D)" }
+            if ($p.H) { W-Hint $p.H }
         } elseif ($line -and $line -match "Disabled") {
             W-Med "$($p.N) presente mas desabilitado (pode ser reabilitado)"
         }
