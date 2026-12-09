@@ -201,33 +201,43 @@ function W-Hint { param([string]$msg) Write-Host ("         >> {0}" -f $msg) -Fo
 function Find-WritablePath {
     param([string]$Path)
     if (-not (Test-Path $Path)) { return $false }
-    # Get-Acl com detecção por SID (locale-safe — funciona em Windows pt-BR, es, etc.)
-    # S-1-1-0=Everyone  S-1-5-11=Authenticated Users  S-1-5-32-545=BUILTIN\Users
-    $lowPrivSids = @("S-1-1-0","S-1-5-11","S-1-5-32-545")
-    try {
-        $acl = Get-Acl $Path -ErrorAction Stop
-        foreach ($ace in $acl.Access) {
-            $ref = $ace.IdentityReference
-            # Converter NTAccount para SID para comparar de forma independente de locale
-            $sid = try { ($ref.Translate([Security.Principal.SecurityIdentifier])).Value } catch { "" }
-            $isLowPriv = ($lowPrivSids -contains $sid) -or ($ref -match "^(Everyone|BUILTIN\\\\Users|BUILTIN\\\\Authenticated Users|NT AUTHORITY\\\\Authenticated Users|Todos|Usuários|Authentifizierte Benutzer)$")
-            if ($isLowPriv -and $ace.FileSystemRights -match "Write|FullControl|Modify") { return $true }
-        }
-    } catch {}
-    return $false
+    # Verificacao real de escrita: tenta criar arquivo temporario (detecta DENY rules que ACL nao mostra)
+    $isDir = (Get-Item $Path -ErrorAction SilentlyContinue) -is [System.IO.DirectoryInfo]
+    if ($isDir) {
+        $tmp = Join-Path $Path ("._peagle_" + [System.IO.Path]::GetRandomFileName())
+        try {
+            [System.IO.File]::WriteAllText($tmp, "")
+            Remove-Item $tmp -Force -ErrorAction SilentlyContinue
+            return $true
+        } catch { return $false }
+    } else {
+        try {
+            $fs = [System.IO.File]::Open($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Write, [System.IO.FileShare]::ReadWrite)
+            $fs.Close()
+            return $true
+        } catch { return $false }
+    }
 }
 
 function Get-UserProfiles {
-    # Enumera perfis via registry (mais completo que listar C:\Users)
+    # Enumera perfis via registry — inclui ServiceProfiles (NetworkService, LocalService, etc.)
     $profiles = [System.Collections.Generic.List[object]]::new()
+    $seen = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
     try {
         Get-ChildItem "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList" -ErrorAction Stop | ForEach-Object {
             $img = (Get-ItemProperty $_.PSPath -ErrorAction SilentlyContinue).ProfileImagePath
-            if ($img -and (Test-Path $img -ErrorAction SilentlyContinue)) {
+            if ($img -and (Test-Path $img -ErrorAction SilentlyContinue) -and $seen.Add($img)) {
                 $profiles.Add([PSCustomObject]@{ FullName=$img; Name=(Split-Path $img -Leaf) })
             }
         }
     } catch {}
+    # ServiceProfiles nao aparecem no ProfileList — adicionar separadamente
+    @("C:\Windows\ServiceProfiles\NetworkService","C:\Windows\ServiceProfiles\LocalService",
+      "C:\Windows\System32\config\systemprofile") | ForEach-Object {
+        if ((Test-Path $_ -ErrorAction SilentlyContinue) -and $seen.Add($_)) {
+            $profiles.Add([PSCustomObject]@{ FullName=$_; Name=(Split-Path $_ -Leaf) })
+        }
+    }
     if ($profiles.Count -eq 0) {
         Get-ChildItem "C:\Users" -Directory -ErrorAction SilentlyContinue | ForEach-Object { $profiles.Add($_) }
     }
@@ -381,12 +391,21 @@ function Invoke-SystemChecks {
 
     W-Sub "Politicas de auditoria (AuditPol)"
     try {
-        $audit = auditpol /get /category:* 2>&1
-        $audit | Where-Object { $_ -match "No Auditing" } | ForEach-Object {
-            W-Med "Auditoria desativada: $($_.Trim())"
+        # /r = CSV output — locale-safe (nao depende de texto "No Auditing" localizado)
+        $auditCsv = auditpol /get /category:* /r 2>&1 | ConvertFrom-Csv -ErrorAction SilentlyContinue
+        if ($auditCsv) {
+            $auditCsv | Where-Object { $_."Inclusion Setting" -eq "No Auditing" } | ForEach-Object {
+                W-Med "Auditoria desativada: $($_.'Subcategory')"
+            }
+            $auditCsv | Where-Object {
+                $_."Inclusion Setting" -match "Success and Failure|Failure" -and
+                $_."Subcategory" -match "Logon|Account|Privilege Use"
+            } | ForEach-Object { W-Ok "Auditoria ativa: $($_.'Subcategory') [$($_.'Inclusion Setting')]" }
+        } else {
+            # Fallback para saida texto se CSV falhar
+            $audit = auditpol /get /category:* 2>&1
+            $audit | Where-Object { $_ -match "No Auditing" } | ForEach-Object { W-Med "Auditoria desativada: $($_.Trim())" }
         }
-        $audit | Where-Object { $_ -match "Success and Failure|Failure" -and $_ -match "Logon|Account|Privilege" } |
-            ForEach-Object { W-Ok "Auditoria ativa: $($_.Trim())" }
     } catch { W-Info "Erro auditpol: $_" }
 
     W-Sub "Windows Event Forwarding (WEF)"
@@ -505,6 +524,24 @@ function Invoke-SystemChecks {
             W-Med "ScriptBlock Logging ativo — comandos PS sendo logados em Event ID 4104"
             W-Med "OPSEC: a execucao DESTA ferramenta esta sendo gravada nos logs do sistema (Event ID 4104)"
         } else { W-Ok "ScriptBlock Logging desabilitado" }
+        # ETW — Microsoft-Windows-PowerShell provider (captura mesmo sem GPO de ScriptBlock Logging)
+        try {
+            $etwSessions = logman query -ets 2>&1 | Where-Object { $_ -match "PowerShell|ETWProvider" }
+            if ($etwSessions) {
+                W-Med "OPSEC: sessao ETW PowerShell ativa — execucao capturada mesmo sem ScriptBlock Logging GPO"
+                $etwSessions | ForEach-Object { W-Data $_.Trim() }
+            }
+        } catch {}
+        # AMSI — verificar se provider esta ativo no processo atual
+        try {
+            $amsiDll = [System.IO.Path]::Combine($env:SystemRoot, "System32", "amsi.dll")
+            $amsiLoaded = [System.AppDomain]::CurrentDomain.GetAssemblies() | Where-Object { $_.Location -match "amsi" }
+            if ((Test-Path $amsiDll) -and $amsiLoaded) {
+                W-Med "OPSEC: AMSI carregado neste processo — scripts em memoria sao inspecionados"
+            } elseif (Test-Path $amsiDll) {
+                W-Info "AMSI: amsi.dll presente mas nao detectado como carregado neste processo"
+            }
+        } catch {}
         # Constrained Language Mode
         $clm = $ExecutionContext.SessionState.LanguageMode
         if ($clm -eq "ConstrainedLanguage") { W-Med "ConstrainedLanguage Mode ativo — operacoes PS limitadas" }
@@ -697,54 +734,53 @@ function Invoke-ServicesChecks {
     try { $allSvcs = @(Get-CimInstance Win32_Service -ErrorAction Stop) }
     catch { W-Info "Win32_Service WMI inacessivel — checks de servicos ignorados: $_"; return }
 
-    W-Sub "Servicos — Unquoted Service Path"
+    # ── Loop unico sobre $allSvcs: Unquoted + Binario gravavel + UNC (evita 3 passagens)
+    W-Sub "Servicos — Unquoted Path / Binario gravavel / UNC"
     try {
-        $found = $false
+        $foundUnquoted = $false; $foundWritable = $false; $foundUNC = $false
+        $trustees = "(WD|BU|IU|AU|LW|S-1-1-0|S-1-5-11|S-1-5-32-545)"
         $allSvcs | Where-Object { $_.PathName } | ForEach-Object {
-            $p = $_.PathName
+            $svc = $_; $p = $svc.PathName
+            # UNC
+            if ($p -match "^\\\\") {
+                W-High "Servico com path UNC: '$($svc.Name)' -> $p"
+                $foundUNC = $true
+            }
+            # Extrair exe preservando espacos
+            $exe = if ($p -match '^"([^"]+)"') { $Matches[1] } else { ($p -split '\s+')[0] }
+            # Binario gravavel
+            if ($exe -and (Test-Path $exe) -and $exe -notmatch 'system32|SysWOW64|WinSxS') {
+                if (Find-WritablePath $exe) {
+                    $sev = if ($svc.StartMode -eq "Auto" -and $svc.State -eq "Running") { "CRIT" } else { "HIGH" }
+                    if ($sev -eq "CRIT") { W-Crit "Servico com binario gravavel: '$($svc.Name)' -> $exe" }
+                    else                 { W-High  "Servico com binario gravavel: '$($svc.Name)' -> $exe" }
+                    $foundWritable = $true
+                }
+            }
+            # Unquoted Service Path
             if ($p -notmatch '^"' -and $p -match ' ' -and $p -match '\.exe' -and $p -notmatch 'system32|SysWOW64') {
-                W-High "Unquoted: '$($_.Name)' (State: $($_.State)) -> $p"
-                # Verificar se algum componente intermediario e gravavel
-                # Extrair apenas o path do executavel, sem argumentos de linha de comando
-                $cleanPath = if ($p -match '\.exe') { ($p -split '(?i)\.exe')[0] + '.exe' } else { ($p -split ' ')[0] }
-                $parts = $cleanPath.Split('\') ; $cur = ""
-                foreach ($part in $parts) {
+                W-High "Unquoted: '$($svc.Name)' (State: $($svc.State)) -> $p"
+                $cleanPath = if ($p -match '\.exe') { ($p -split '(?i)\.exe')[0] + '.exe' } else { ($p -split '\s+')[0] }
+                $cur = ""
+                foreach ($part in $cleanPath.Split('\')) {
                     if ($cur -ne "") { $cur += "\" }
                     $cur += $part
                     if ($cur -match ' ' -and (Test-Path $cur) -and (Find-WritablePath $cur)) {
                         W-Crit "  -> Componente gravavel: $cur"
                     }
                 }
-                $found = $true
+                $foundUnquoted = $true
             }
         }
-        if (-not $found) { W-Ok "Nenhum Unquoted Service Path fora do System32" }
-    } catch { W-Info "Erro unquoted: $_" }
-
-    W-Sub "Servicos — binario gravavel"
-    try {
-        $found = $false
-        $allSvcs | Where-Object { $_.PathName } | ForEach-Object {
-            # Extrair path preservando espacos: "C:\Program Files\svc.exe" -arg -> C:\Program Files\svc.exe
-            $raw = $_.PathName
-            $exe = if ($raw -match '^"([^"]+)"') { $Matches[1] } else { ($raw -split '\s+')[0] }
-            if ((Test-Path $exe) -and $exe -notmatch 'system32|SysWOW64|WinSxS') {
-                if (Find-WritablePath $exe) {
-                    $sev = if ($_.StartMode -eq "Auto" -and $_.State -eq "Running") { "CRIT" } else { "HIGH" }
-                    if ($sev -eq "CRIT") { W-Crit "Servico com binario gravavel: '$($_.Name)' -> $exe" }
-                    else                 { W-High  "Servico com binario gravavel: '$($_.Name)' -> $exe" }
-                    $found = $true
-                }
-            }
-        }
-        if (-not $found) { W-Ok "Nenhum servico com binario gravavel" }
-    } catch { W-Info "Erro binarios: $_" }
+        if (-not $foundUnquoted)  { W-Ok "Nenhum Unquoted Service Path fora do System32" }
+        if (-not $foundWritable)  { W-Ok "Nenhum servico com binario gravavel" }
+        if (-not $foundUNC)       { W-Ok "Nenhum servico com path UNC" }
+    } catch { W-Info "Erro checks servicos: $_" }
 
     W-Sub "Servicos — permissao fraca na SCM (sc sdshow) e reconfigurar (sc config)"
     try {
         $foundSddl = $false
         $foundCfg  = $false
-        $trustees  = "(WD|BU|IU|AU|LW|S-1-1-0|S-1-5-11|S-1-5-32-545)"
         $allSvcs | Where-Object { $_.StartMode -eq "Auto" -and $_.State -eq "Running" } |
         Select-Object -First 50 | ForEach-Object {
             $svc  = $_
@@ -764,12 +800,6 @@ function Invoke-ServicesChecks {
         if (-not $foundSddl) { W-Ok "Nenhuma permissao SCM perigosa detectada (Auto+Running, amostra 50)" }
         if (-not $foundCfg)  { W-Ok "Nenhum servico Auto+Running reconfiguravel por user comum" }
     } catch { W-Info "Erro SCM SDDL: $_" }
-
-    W-Sub "Servicos com paths UNC"
-    try {
-        $allSvcs | Where-Object { $_.PathName -match "^\\\\" } |
-        ForEach-Object { W-High "Servico com path UNC: '$($_.Name)' -> $($_.PathName)" }
-    } catch {}
 
     W-Sub "Scheduled Tasks — binarios graváveis e autores suspeitos"
     try {
@@ -1337,6 +1367,21 @@ function Invoke-ADCSChecks {
         }
     }
 
+    W-Sub "ESC5 — ACL fraca no objeto da CA no AD"
+    # ESC5: GenericAll/WriteDACL/WriteOwner sobre o objeto CA no AD permite modificar templates e emitir certs arbitrarios
+    @($caContainer.Children) | ForEach-Object {
+        $ca = $_
+        try {
+            $ca.ObjectSecurity.Access | Where-Object {
+                $dangerIds -contains $_.IdentityReference.Value -and
+                $_.ActiveDirectoryRights -match "GenericAll|WriteDacl|WriteOwner|GenericWrite"
+            } | ForEach-Object {
+                W-Crit "ESC5: objeto CA '$($ca.Properties['name'][0])' — $($_.IdentityReference) tem '$($_.ActiveDirectoryRights)' — controle total sobre a CA"
+                W-Data "Ferramenta: Certify.exe cas  |  certipy ca -ca <nome> -add-officer <conta>"
+            }
+        } catch {}
+    }
+
     W-Sub "ESC6 — EDITF_ATTRIBUTESUBJECTALTNAME2 na CA"
     @($caContainer.Children) | ForEach-Object {
         $caName = $_.Properties["name"][0]
@@ -1368,13 +1413,26 @@ function Invoke-ADCSChecks {
 
     W-Sub "ESC9 — CT_FLAG_NO_SECURITY_EXTENSION (szOID_NTDS_CA_SECURITY_EXT desabilitada no template)"
     try {
-        # Reutiliza $templates ja carregado (evita novo DirectorySearcher redundante)
+        $me    = [System.Security.Principal.WindowsIdentity]::GetCurrent()
+        $myIds = @($me.Name) + @($me.Groups | ForEach-Object { try { $_.Translate([System.Security.Principal.NTAccount]).Value } catch {} })
         $templates | ForEach-Object {
-            $tName = $_.Properties["name"][0]
-            $nflag = $_.Properties["msPKI-Certificate-Name-Flag"]
+            $tpl   = $_
+            $tName = $tpl.Properties["name"][0]
+            $nflag = $tpl.Properties["msPKI-Certificate-Name-Flag"]
             # CT_FLAG_NO_SECURITY_EXTENSION = 0x80000 (bit 19)
             if ($nflag -and ([int]$nflag[0] -band 0x80000)) {
-                W-High "ESC9: template '$tName' tem CT_FLAG_NO_SECURITY_EXTENSION — SID nao embutido no cert"
+                # Verificar se conta atual tem permissao de enrollment (Enroll = ExtendedRight 0x0100)
+                $canEnroll = $tpl.ObjectSecurity.Access | Where-Object {
+                    $myIds -contains $_.IdentityReference.Value -and
+                    $_.ActiveDirectoryRights -match "ExtendedRight|GenericAll" -and
+                    ($_.ObjectType -eq [guid]"0e10c968-78fb-11d2-90d4-00c04f79dc55" -or
+                     $_.ObjectType -eq [guid]"00000000-0000-0000-0000-000000000000")
+                }
+                if ($canEnroll) {
+                    W-High "ESC9: template '$tName' tem CT_FLAG_NO_SECURITY_EXTENSION e conta atual PODE enrollar — SID nao embutido no cert"
+                } else {
+                    W-Info "ESC9: template '$tName' tem CT_FLAG_NO_SECURITY_EXTENSION mas conta atual nao tem permissao de enrollment"
+                }
             }
         }
     } catch { W-Info "ESC9: erro ao enumerar templates: $_" }
@@ -1438,11 +1496,24 @@ function Invoke-ADCSChecks {
     W-Data "Ferramenta: Whisker.exe add /target:<usuario>"
 
     W-Sub "ESC16 — szOID_NTDS_CA_SECURITY_EXT desabilitada"
+    # Reutiliza $myIds calculado no ESC9 (ja definido acima)
     @($caContainer.Children) | ForEach-Object {
-        $caName = $_.Properties["name"][0]
-        $rap    = $_.Properties["msPKI-RA-Application-Policies"]
+        $ca     = $_
+        $caName = $ca.Properties["name"][0]
+        $rap    = $ca.Properties["msPKI-RA-Application-Policies"]
         if ($rap -and ("$rap" -match "1\.3\.6\.1\.4\.1\.311\.25\.2")) {
-            W-Crit "ESC16: CA '$caName' desabilitou szOID_NTDS_CA_SECURITY_EXT"
+            # Verificar se conta atual tem permissao de Request na CA (Enroll = 0x0100 no objeto CA)
+            $canRequest = try {
+                $ca.ObjectSecurity.Access | Where-Object {
+                    $myIds -contains $_.IdentityReference.Value -and
+                    $_.ActiveDirectoryRights -match "ExtendedRight|GenericAll"
+                }
+            } catch { $null }
+            if ($canRequest) {
+                W-Crit "ESC16: CA '$caName' desabilitou szOID_NTDS_CA_SECURITY_EXT e conta atual pode solicitar certs"
+            } else {
+                W-Info "ESC16: CA '$caName' desabilitou szOID_NTDS_CA_SECURITY_EXT mas conta atual sem permissao de request"
+            }
         }
     }
 
@@ -1828,10 +1899,11 @@ function Invoke-ModernChecks {
         @{ N="SeEnableDelegationPrivilege";  S="HIGH"; D="configurar delegacao Kerberos irrestrita" },
         @{ N="SeManageVolumePrivilege";      S="HIGH"; D="modificar volumes diretamente (bypass permissions)" }
     )
-    $whoamiAll = whoami /all 2>&1
-    $privOut   = $whoamiAll
+    # whoami /priv isolado — evita match acidental em campos de grupo/claim do /all
+    $whoamiPriv = whoami /priv 2>&1
+    $whoamiAll  = whoami /all  2>&1
     foreach ($p in $privs) {
-        $line = $privOut | Where-Object { $_ -match $p.N }
+        $line = $whoamiPriv | Where-Object { $_ -match [regex]::Escape($p.N) }
         if ($line -and $line -match "Enabled") {
             if ($p.S -eq "CRIT") { W-Crit "$($p.N) ATIVO — $($p.D)" }
             else                  { W-High "$($p.N) ATIVO — $($p.D)" }
@@ -1874,27 +1946,32 @@ function Invoke-ModernChecks {
         if (-not $found) { W-Ok "AppLocker sem regras em paths graváveis" }
     } catch { W-Info "AppLocker nao configurado: $_" }
 
-    W-Sub "COM Objects — binarios graváveis (amostra 300)"
+    W-Sub "COM Objects — binarios graváveis (terceiros, sem Microsoft/Windows)"
     if ($Fast) { W-Info "COM Objects: pulado (-Fast ativo)" }
     else { try {
         if (-not (Test-Path HKCR:)) {
             New-PSDrive -Name HKCR -PSProvider Registry -Root HKEY_CLASSES_ROOT | Out-Null
         }
         $found = $false
-        Get-ChildItem "HKCR:\CLSID" | Select-Object -First 300 | ForEach-Object {
-            $ls = "$($_.PSPath)\LocalServer32"
-            if (Test-Path $ls) {
-                $exe = (Get-ItemProperty $ls)."(default)"
-                if ($exe) {
-                    $ep = if ($exe -match '"') { ($exe -split '"')[1] } else { ($exe -split ' ')[0] }
-                    if ($ep -and (Test-Path $ep) -and (Find-WritablePath $ep)) {
-                        W-High "COM gravavel: CLSID=$($_.PSChildName) | $ep"
-                        $found = $true
+        # Filtrar CLSIDs cujo InprocServer32/LocalServer32 nao aponta para system32/SysWOW64/WinSxS
+        # Terceiros sao os alvos relevantes; Microsoft nao e gravavel em condicoes normais
+        Get-ChildItem "HKCR:\CLSID" -ErrorAction SilentlyContinue | ForEach-Object {
+            $clsid = $_
+            foreach ($serverKey in @("LocalServer32","InprocServer32")) {
+                $sk = "$($clsid.PSPath)\$serverKey"
+                if (Test-Path $sk) {
+                    $exe = (Get-ItemProperty $sk -ErrorAction SilentlyContinue)."(default)"
+                    if ($exe -and $exe -notmatch 'system32|SysWOW64|WinSxS|\\Windows\\') {
+                        $ep = if ($exe -match '^"([^"]+)"') { $Matches[1] } else { ($exe -split '\s+')[0] }
+                        if ($ep -and (Test-Path $ep) -and (Find-WritablePath $ep)) {
+                            W-High "COM gravavel: CLSID=$($clsid.PSChildName) [$serverKey] | $ep"
+                            $found = $true
+                        }
                     }
                 }
             }
         }
-        if (-not $found) { W-Ok "COM objects: sem binario gravavel (300 amostras)" }
+        if (-not $found) { W-Ok "COM objects: sem binario gravavel de terceiros" }
     } catch { W-Info "Erro COM: $_" } }
 
     W-Sub "Named Pipes — impersonation e pipes suspeitos"
