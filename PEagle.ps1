@@ -166,10 +166,12 @@ function W-Sec {
     Write-Host "  $line" -ForegroundColor DarkCyan
 }
 
+$script:_SubTimestamp = ""
 function W-Sub {
     param([string]$Title)
     W-SubFlush
     $script:_CurrSub      = $Title
+    $script:_SubTimestamp = Get-Date -Format 'o'   # timestamp unico por secao
     $script:_SubFindStart = $script:CountCrit + $script:CountHigh + $script:CountMed
     Write-Host ""
     Write-Host ("  >> {0}" -f $Title) -ForegroundColor Blue
@@ -178,19 +180,19 @@ function W-Sub {
 function W-Crit {
     param([string]$msg)
     $script:CountCrit++
-    $script:Findings.Add(@{ Severity="CRITICAL"; Section=$script:_CurrSec; Check=$script:_CurrSub; Message=$msg; Timestamp=(Get-Date -Format 'o') })
+    $script:Findings.Add(@{ Severity="CRITICAL"; Section=$script:_CurrSec; Check=$script:_CurrSub; Message=$msg; Timestamp=$script:_SubTimestamp })
     Write-Host ("  [CRIT] {0}" -f $msg) -ForegroundColor Red
 }
 function W-High {
     param([string]$msg)
     $script:CountHigh++
-    $script:Findings.Add(@{ Severity="HIGH"; Section=$script:_CurrSec; Check=$script:_CurrSub; Message=$msg; Timestamp=(Get-Date -Format 'o') })
+    $script:Findings.Add(@{ Severity="HIGH"; Section=$script:_CurrSec; Check=$script:_CurrSub; Message=$msg; Timestamp=$script:_SubTimestamp })
     Write-Host ("  [HIGH] {0}" -f $msg) -ForegroundColor Yellow
 }
 function W-Med {
     param([string]$msg)
     $script:CountMed++
-    $script:Findings.Add(@{ Severity="MEDIUM"; Section=$script:_CurrSec; Check=$script:_CurrSub; Message=$msg; Timestamp=(Get-Date -Format 'o') })
+    $script:Findings.Add(@{ Severity="MEDIUM"; Section=$script:_CurrSec; Check=$script:_CurrSub; Message=$msg; Timestamp=$script:_SubTimestamp })
     Write-Host ("  [ MED] {0}" -f $msg) -ForegroundColor Magenta
 }
 function W-Ok   { param([string]$msg) Write-Host ("  [  OK] {0}" -f $msg) -ForegroundColor DarkGreen }
@@ -245,7 +247,13 @@ function Get-UserProfiles {
 }
 
 function Test-Admin  { ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator) }
-function Test-Domain { try { (Get-CimInstance Win32_ComputerSystem).PartOfDomain } catch { $false } }
+$script:_InDomainCache = $null
+function Test-Domain {
+    if ($script:_InDomainCache -eq $null) {
+        $script:_InDomainCache = try { [bool](Get-CimInstance Win32_ComputerSystem -ErrorAction Stop).PartOfDomain } catch { $false }
+    }
+    return $script:_InDomainCache
+}
 
 # ─── MODULO: SISTEMA ────────────────────────────────────────────────────────
 
@@ -391,8 +399,11 @@ function Invoke-SystemChecks {
 
     W-Sub "Politicas de auditoria (AuditPol)"
     try {
-        # /r = CSV output — locale-safe (nao depende de texto "No Auditing" localizado)
-        $auditCsv = auditpol /get /category:* /r 2>&1 | ConvertFrom-Csv -ErrorAction SilentlyContinue
+        # /r = CSV output — locale-safe; job com timeout para evitar travar em DC inacessivel
+        $auditJob = Start-Job { auditpol /get /category:* /r 2>&1 }
+        $auditRaw = $auditJob | Wait-Job -Timeout 10 | Receive-Job -ErrorAction SilentlyContinue
+        Remove-Job $auditJob -Force
+        $auditCsv = $auditRaw | ConvertFrom-Csv -ErrorAction SilentlyContinue
         if ($auditCsv) {
             $auditCsv | Where-Object { $_."Inclusion Setting" -eq "No Auditing" } | ForEach-Object {
                 W-Med "Auditoria desativada: $($_.'Subcategory')"
@@ -403,8 +414,7 @@ function Invoke-SystemChecks {
             } | ForEach-Object { W-Ok "Auditoria ativa: $($_.'Subcategory') [$($_.'Inclusion Setting')]" }
         } else {
             # Fallback para saida texto se CSV falhar
-            $audit = auditpol /get /category:* 2>&1
-            $audit | Where-Object { $_ -match "No Auditing" } | ForEach-Object { W-Med "Auditoria desativada: $($_.Trim())" }
+            $auditRaw | Where-Object { $_ -match "No Auditing" } | ForEach-Object { W-Med "Auditoria desativada: $($_.Trim())" }
         }
     } catch { W-Info "Erro auditpol: $_" }
 
@@ -645,6 +655,9 @@ function Invoke-NetworkChecks {
     } catch { route print 2>&1 | Select-Object -First 30 | ForEach-Object { W-Data $_ } }
 
     $netstatOut = netstat -ano 2>&1
+    # Mapa PID->nome construido uma vez — evita N chamadas Get-Process (uma por porta)
+    $procMap = @{}
+    try { Get-Process -ErrorAction Stop | ForEach-Object { $procMap[[string]$_.Id] = $_.ProcessName } } catch {}
 
     W-Sub "Portas em escuta (LISTENING)"
     try {
@@ -653,10 +666,9 @@ function Invoke-NetworkChecks {
             $parts = $_ -split '\s+' | Where-Object { $_ -ne "" }
             if ($parts.Count -ge 5) {
                 $localAddr = $parts[1]
-                # Em linhas IPv6 o campo LISTENING pode estar no indice 3 (sem estado local/remoto separado)
                 # Formato: Proto  LocalAddr  ForeignAddr  State  PID
-                $pid = $parts[-1]   # PID esta sempre na ultima coluna do netstat
-                $procName  = try { (Get-Process -Id ([int]$pid) -ErrorAction Stop).ProcessName } catch { "N/A" }
+                $pid      = $parts[-1]   # PID esta sempre na ultima coluna do netstat
+                $procName = if ($procMap.ContainsKey($pid)) { $procMap[$pid] } else { "N/A" }
                 # Portas internas (127.0.0.1) com nome de processo
                 $highlight = $localAddr -match "127\.0\.0\.1"
                 if ($highlight) { W-Med "LOCAL  $($localAddr.PadRight(25)) PID $($pid.PadLeft(6))  $procName" }
@@ -991,7 +1003,10 @@ function Invoke-CredsChecks {
 
     W-Sub "Windows Credential Manager"
     try {
-        cmdkey /list 2>&1 | Where-Object { $_ -match "Target|User|Type" -and $_ -notmatch "Currently" } |
+        $cmdkeyJob = Start-Job { cmdkey /list 2>&1 }
+        $cmdkeyOut = $cmdkeyJob | Wait-Job -Timeout 8 | Receive-Job -ErrorAction SilentlyContinue
+        Remove-Job $cmdkeyJob -Force
+        $cmdkeyOut | Where-Object { $_ -match "Target|User|Type" -and $_ -notmatch "Currently" } |
         ForEach-Object { W-High $_ }
     } catch {}
 
@@ -1130,7 +1145,7 @@ function Invoke-CredsChecks {
         ForEach-Object { W-High "Chave SSH: $($_.FullName)" }
 
     W-Sub "IIS web.config — connection strings"
-    Get-ChildItem "C:\inetpub" -Recurse -Filter "web.config" | ForEach-Object {
+    Get-ChildItem "C:\inetpub" -Recurse -Depth 5 -Filter "web.config" | ForEach-Object {
         $filePath = $_.FullName
         try {
             # XmlReaderSettings com DTD desabilitado — previne XXE via web.config malicioso
@@ -1150,7 +1165,7 @@ function Invoke-CredsChecks {
 
     W-Sub "Arquivos com senhas (Desktop + Documents)"
     @("$env:USERPROFILE\Desktop","$env:USERPROFILE\Documents") | ForEach-Object {
-        Get-ChildItem $_ -Recurse -Include "*.txt","*.xml","*.ini","*.cfg","*.conf","*.ps1","*.bat" | ForEach-Object {
+        Get-ChildItem $_ -Recurse -Depth 3 -Include "*.txt","*.xml","*.ini","*.cfg","*.conf","*.ps1","*.bat" | ForEach-Object {
             try {
                 $hits = Get-Content $_.FullName -TotalCount 200 |
                         Where-Object { $_ -match "password\s*=|passwd\s*=|secret\s*=|token\s*=|api.key\s*=" }
@@ -1164,16 +1179,24 @@ function Invoke-CredsChecks {
 
     W-Sub "WiFi — senhas em texto claro"
     try {
-        netsh wlan show profiles 2>&1 | Where-Object { $_ -match "All User Profile" } | ForEach-Object {
-            $n   = ($_ -split ":", 2)[1].Trim()
-            $key = netsh wlan show profile name="$n" key=clear 2>&1 | Where-Object { $_ -match "Key Content" }
+        $wifiJob = Start-Job { netsh wlan show profiles 2>&1 }
+        $wifiProfiles = $wifiJob | Wait-Job -Timeout 8 | Receive-Job -ErrorAction SilentlyContinue
+        Remove-Job $wifiJob -Force
+        $wifiProfiles | Where-Object { $_ -match "All User Profile" } | ForEach-Object {
+            $n       = ($_ -split ":", 2)[1].Trim()
+            $keyJob  = Start-Job -ScriptBlock { param($p) netsh wlan show profile name="$p" key=clear 2>&1 } -ArgumentList $n
+            $keyOut  = $keyJob | Wait-Job -Timeout 5 | Receive-Job -ErrorAction SilentlyContinue
+            Remove-Job $keyJob -Force
+            $key = $keyOut | Where-Object { $_ -match "Key Content" }
             if ($key) { W-High "WiFi '$n': $(($key -split ':', 2)[1].Trim())" }
         }
     } catch {}
 
     W-Sub "Kerberos tickets (klist)"
     try {
-        $klist = klist 2>&1
+        $klistJob = Start-Job { klist 2>&1 }
+        $klist = $klistJob | Wait-Job -Timeout 8 | Receive-Job -ErrorAction SilentlyContinue
+        Remove-Job $klistJob -Force
         if ($klist -notmatch "No credentials|error") {
             $tickets = $klist | Where-Object { $_ -match "#\d|Server:|KerbTicket|Ticket Flags" }
             if ($tickets) {
@@ -1244,7 +1267,7 @@ function Invoke-CredsChecks {
 
     W-Sub "Arquivos .reg com senhas"
     try {
-        Get-ChildItem "C:\Users\$env:USERNAME" -Recurse -Include "*.reg" -ErrorAction SilentlyContinue |
+        Get-ChildItem "C:\Users\$env:USERNAME" -Recurse -Depth 4 -Include "*.reg" -ErrorAction SilentlyContinue |
         Select-Object -First 20 | ForEach-Object {
             $hits = Get-Content $_.FullName -ErrorAction SilentlyContinue |
                     Where-Object { $_ -match "password|passwd|pwd|secret" }
@@ -1406,13 +1429,26 @@ function Invoke-ADCSChecks {
     }
 
     W-Sub "ESC8 — Web Enrollment HTTP"
-    @($caContainer.Children) | ForEach-Object {
-        $h = $_.Properties["dNSHostName"][0]
-        if ($h) {
-            try {
-                $r = Invoke-WebRequest "http://$h/certsrv/" -TimeoutSec 5 -UseBasicParsing -ErrorAction Stop
-                W-Crit "ESC8: Web Enrollment HTTP em http://$h/certsrv/ — vulneravel a NTLM relay"
-            } catch { W-Ok "ESC8: http://$h/certsrv/ nao acessivel" }
+    $esc8Hosts = @($caContainer.Children) | Where-Object { $_.Properties["dNSHostName"][0] } |
+                 ForEach-Object { $_.Properties["dNSHostName"][0] }
+    if ($esc8Hosts) {
+        # Disparar todas as requisicoes em paralelo (uma por CA) com timeout de 2s
+        $esc8Jobs = $esc8Hosts | ForEach-Object {
+            $h = $_
+            Start-Job -ScriptBlock {
+                param($host_)
+                try {
+                    $null = Invoke-WebRequest "http://$host_/certsrv/" -TimeoutSec 2 -UseBasicParsing -ErrorAction Stop
+                    return $host_
+                } catch { return $null }
+            } -ArgumentList $h
+        }
+        $esc8Jobs | Wait-Job -Timeout 6 | Out-Null
+        $esc8Jobs | ForEach-Object {
+            $result = Receive-Job $_ -ErrorAction SilentlyContinue
+            Remove-Job $_ -Force
+            if ($result) { W-Crit "ESC8: Web Enrollment HTTP em http://$result/certsrv/ — vulneravel a NTLM relay" }
+            else          { W-Ok  "ESC8: http://$($_.Name)/certsrv/ nao acessivel" }
         }
     }
 
@@ -1708,7 +1744,7 @@ function Invoke-ADChecks {
                 $n   = $_.Properties["samaccountname"][0]
                 $svs = $_.Properties["msds-allowedtodelegateto"] -join " | "
                 # UAC 0x1000000 = TRUSTED_TO_AUTH_FOR_DELEGATION (Protocol Transition)
-                $uac = if ($_.Properties["useraccountcontrol"].Count -gt 0) { [int]$_.Properties["useraccountcontrol"][0] } else { 0 }
+                $uac = if ($_.Properties["useraccountcontrol"].Count -gt 0) { try { [int64]$_.Properties["useraccountcontrol"][0] } catch { 0 } } else { 0 }
                 $proto = ($uac -band 0x1000000) -ne 0
                 if ($proto) { W-Crit "  $n — Protocol Transition (qualquer usuario) -> $svs" }
                 else        { W-High "  $n — Kerberos only -> $svs" }
