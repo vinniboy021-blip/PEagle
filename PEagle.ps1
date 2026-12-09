@@ -1359,12 +1359,14 @@ function Invoke-ADCSChecks {
     $dangerIds = @("Everyone","Authenticated Users","Domain Users","BUILTIN\Users")
     $templates | ForEach-Object {
         $tpl = $_
-        $tpl.ObjectSecurity.Access | Where-Object {
-            $dangerIds -contains $_.IdentityReference.Value -and
-            $_.ActiveDirectoryRights -match "GenericAll|WriteDacl|WriteOwner|WriteProperty"
-        } | ForEach-Object {
-            W-Crit "ESC4: '$($tpl.Properties['name'][0])' | $($_.IdentityReference) -> $($_.ActiveDirectoryRights)"
-        }
+        try {
+            $tpl.ObjectSecurity.Access | Where-Object {
+                $dangerIds -contains $_.IdentityReference.Value -and
+                $_.ActiveDirectoryRights -match "GenericAll|WriteDacl|WriteOwner|WriteProperty"
+            } | ForEach-Object {
+                W-Crit "ESC4: '$($tpl.Properties['name'][0])' | $($_.IdentityReference) -> $($_.ActiveDirectoryRights)"
+            }
+        } catch {}
     }
 
     W-Sub "ESC5 — ACL fraca no objeto da CA no AD"
@@ -1384,9 +1386,10 @@ function Invoke-ADCSChecks {
 
     W-Sub "ESC6 — EDITF_ATTRIBUTESUBJECTALTNAME2 na CA"
     @($caContainer.Children) | ForEach-Object {
-        $caName = $_.Properties["name"][0]
-        $eflag  = $_.Properties["msPKI-Enrollment-Flag"]
-        if ($eflag -and ([int]$eflag[0] -band 0x40)) {
+        $caName  = $_.Properties["name"][0]
+        $eflag   = $_.Properties["msPKI-Enrollment-Flag"]
+        $eflagVal = try { [int64]$eflag[0] } catch { $null }
+        if ($eflagVal -ne $null -and ($eflagVal -band 0x40)) {
             W-Crit "ESC6: CA '$caName' tem EDITF_ATTRIBUTESUBJECTALTNAME2"
         }
     }
@@ -1394,10 +1397,12 @@ function Invoke-ADCSChecks {
     W-Sub "ESC7 — ACL fraca na CA"
     @($caContainer.Children) | ForEach-Object {
         $ca = $_
-        $ca.ObjectSecurity.Access | Where-Object {
-            $dangerIds -contains $_.IdentityReference.Value -and
-            $_.ActiveDirectoryRights -match "GenericAll|WriteDacl|WriteOwner"
-        } | ForEach-Object { W-Crit "ESC7: CA '$($ca.Properties['name'][0])' | $($_.IdentityReference) -> $($_.ActiveDirectoryRights)" }
+        try {
+            $ca.ObjectSecurity.Access | Where-Object {
+                $dangerIds -contains $_.IdentityReference.Value -and
+                $_.ActiveDirectoryRights -match "GenericAll|WriteDacl|WriteOwner"
+            } | ForEach-Object { W-Crit "ESC7: CA '$($ca.Properties['name'][0])' | $($_.IdentityReference) -> $($_.ActiveDirectoryRights)" }
+        } catch {}
     }
 
     W-Sub "ESC8 — Web Enrollment HTTP"
@@ -1411,16 +1416,21 @@ function Invoke-ADCSChecks {
         }
     }
 
+    # Calcular $myIds uma vez — reutilizado em ESC9 e ESC16
+    $myIds = try {
+        $me = [System.Security.Principal.WindowsIdentity]::GetCurrent()
+        @($me.Name) + @($me.Groups | ForEach-Object { try { $_.Translate([System.Security.Principal.NTAccount]).Value } catch {} })
+    } catch { @() }
+
     W-Sub "ESC9 — CT_FLAG_NO_SECURITY_EXTENSION (szOID_NTDS_CA_SECURITY_EXT desabilitada no template)"
     try {
-        $me    = [System.Security.Principal.WindowsIdentity]::GetCurrent()
-        $myIds = @($me.Name) + @($me.Groups | ForEach-Object { try { $_.Translate([System.Security.Principal.NTAccount]).Value } catch {} })
         $templates | ForEach-Object {
             $tpl   = $_
             $tName = $tpl.Properties["name"][0]
             $nflag = $tpl.Properties["msPKI-Certificate-Name-Flag"]
+            $nflagVal = try { [int64]$nflag[0] } catch { $null }
             # CT_FLAG_NO_SECURITY_EXTENSION = 0x80000 (bit 19)
-            if ($nflag -and ([int]$nflag[0] -band 0x80000)) {
+            if ($nflagVal -ne $null -and ($nflagVal -band 0x80000)) {
                 # Verificar se conta atual tem permissao de enrollment (Enroll = ExtendedRight 0x0100)
                 $canEnroll = $tpl.ObjectSecurity.Access | Where-Object {
                     $myIds -contains $_.IdentityReference.Value -and
@@ -1439,10 +1449,11 @@ function Invoke-ADCSChecks {
 
     W-Sub "ESC11 — CA sem IF_REQUIRESSL (certreq sobre HTTP sem TLS)"
     @($caContainer.Children) | ForEach-Object {
-        $caName   = $_.Properties["name"][0]
-        $caFlags  = $_.Properties["flags"]
+        $caName    = $_.Properties["name"][0]
+        $caFlags   = $_.Properties["flags"]
+        $caFlagVal = try { [int64]$caFlags[0] } catch { $null }
         # IF_REQUIRESSL = 0x20 — se ausente, certreq pode ser feito sobre HTTP sem TLS
-        if ($caFlags -and (([int]$caFlags[0] -band 0x20) -eq 0)) {
+        if ($caFlagVal -ne $null -and (($caFlagVal -band 0x20) -eq 0)) {
             W-High "ESC11: CA '$caName' nao tem IF_REQUIRESSL — relay de certreq HTTP possivel"
         }
     }
@@ -1537,6 +1548,12 @@ function Invoke-ADChecks {
     $domainDN = "DC=" + ($domain.Name -replace "\.",",DC=")
     W-Info "Dominio: $($domain.Name) | DN: $domainDN"
 
+    # Calcular $myIds uma vez — reutilizado em ACLs AD, GPO Write e outros checks
+    $myIds = try {
+        $me = [System.Security.Principal.WindowsIdentity]::GetCurrent()
+        @($me.Name) + @($me.Groups | ForEach-Object { try { $_.Translate([System.Security.Principal.NTAccount]).Value } catch {} })
+    } catch { @() }
+
     function LDAP-Search {
         param([string]$Filter, [string[]]$Props, [int]$PageSize=500)
         $s = New-Object System.DirectoryServices.DirectorySearcher
@@ -1544,7 +1561,11 @@ function Invoke-ADChecks {
         $s.Filter     = $Filter
         $s.PageSize   = $PageSize
         if ($Props) { $Props | ForEach-Object { $s.PropertiesToLoad.Add($_) | Out-Null } }
-        return $s.FindAll()
+        $col = $s.FindAll()
+        # Materializar em array para liberar a conexao LDAP/COM imediatamente
+        $results = @($col)
+        $col.Dispose()
+        return $results
     }
 
     W-Sub "Informacoes do dominio"
@@ -1651,8 +1672,6 @@ function Invoke-ADChecks {
 
     W-Sub "ACLs AD — GenericAll/WriteDACL sobre grupos privilegiados"
     try {
-        $me     = [System.Security.Principal.WindowsIdentity]::GetCurrent()
-        $myIds  = @($me.Name) + @($me.Groups | ForEach-Object { try { $_.Translate([System.Security.Principal.NTAccount]).Value } catch {} })
         $groups = @("Domain Admins","Enterprise Admins","Schema Admins","Administrators","Account Operators","Backup Operators","DNSAdmins")
         foreach ($gn in $groups) {
             $s = New-Object System.DirectoryServices.DirectorySearcher
@@ -1724,9 +1743,7 @@ function Invoke-ADChecks {
 
     W-Sub "GPO — Write access para conta atual"
     try {
-        $me    = [System.Security.Principal.WindowsIdentity]::GetCurrent()
-        $myIds = @($me.Name) + @($me.Groups | ForEach-Object { try { $_.Translate([System.Security.Principal.NTAccount]).Value } catch {} })
-        $rs    = LDAP-Search "(objectClass=groupPolicyContainer)" @("displayName","gPCFileSysPath","nTSecurityDescriptor")
+        $rs = LDAP-Search "(objectClass=groupPolicyContainer)" @("displayName","gPCFileSysPath","nTSecurityDescriptor")
         $rs | ForEach-Object {
             $gpoName = $_.Properties["displayname"][0]
             $gpoPath = $_.Properties["gpcfilesyspath"][0]
