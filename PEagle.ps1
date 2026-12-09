@@ -144,6 +144,21 @@ $script:CountHigh = 0
 $script:CountMed  = 0
 # Findings estruturados para Json/Csv
 $script:Findings    = [System.Collections.Generic.List[hashtable]]::new()
+
+# Cache global de Win32_OperatingSystem, Win32_ComputerSystem e HotFixes — evita chamadas repetidas
+$script:_OsInfo    = $null
+$script:_CsInfo    = $null
+$script:_HotFixes  = $null
+$script:_HkSet     = $null
+try { $script:_OsInfo = Get-CimInstance Win32_OperatingSystem -ErrorAction Stop } catch {}
+try { $script:_CsInfo = Get-CimInstance Win32_ComputerSystem  -ErrorAction Stop } catch {}
+try {
+    $script:_HotFixes = @((Get-HotFix -ErrorAction Stop).HotFixID | Where-Object { $_ })
+    $script:_HkSet    = [System.Collections.Generic.HashSet[string]]::new([string[]]$script:_HotFixes, [System.StringComparer]::OrdinalIgnoreCase)
+} catch {
+    $script:_HotFixes = @()
+    $script:_HkSet    = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+}
 $script:_CurrSec    = ""
 $script:_CurrSub    = ""
 $script:_SecIdx     = 0
@@ -169,8 +184,8 @@ function W-Banner {
     Write-Host ""
 
     try {
-        $os  = Get-CimInstance Win32_OperatingSystem  -ErrorAction Stop
-        $cs  = Get-CimInstance Win32_ComputerSystem   -ErrorAction Stop
+        $os  = if ($script:_OsInfo) { $script:_OsInfo } else { Get-CimInstance Win32_OperatingSystem -ErrorAction Stop }
+        $cs  = if ($script:_CsInfo) { $script:_CsInfo } else { Get-CimInstance Win32_ComputerSystem  -ErrorAction Stop }
         $cpu = (Get-CimInstance Win32_Processor -ErrorAction Stop | Select-Object -First 1).Name
         $ram = [math]::Round($cs.TotalPhysicalMemory/1GB,1)
         $domain = if ($cs.Domain -and $cs.Domain -ne $env:COMPUTERNAME) { $cs.Domain } else { "(workgroup)" }
@@ -315,13 +330,36 @@ function Get-UserProfiles {
     return $profiles
 }
 
-function Test-Admin  { ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator) }
+$script:_IsAdminCache = $null
+function Test-Admin {
+    if ($script:_IsAdminCache -eq $null) {
+        $script:_IsAdminCache = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+    }
+    return $script:_IsAdminCache
+}
 $script:_InDomainCache = $null
 function Test-Domain {
     if ($script:_InDomainCache -eq $null) {
-        $script:_InDomainCache = try { [bool](Get-CimInstance Win32_ComputerSystem -ErrorAction Stop).PartOfDomain } catch { $false }
+        $script:_InDomainCache = if ($script:_CsInfo) { [bool]$script:_CsInfo.PartOfDomain } else { try { [bool](Get-CimInstance Win32_ComputerSystem -ErrorAction Stop).PartOfDomain } catch { $false } }
     }
     return $script:_InDomainCache
+}
+
+function Invoke-WiFiScan {
+    # Funcao centralizada — chamada por Network e Creds para evitar scan duplicado
+    try {
+        $wifiJob = Start-Job { netsh wlan show profiles 2>&1 }
+        $wifiProfiles = $wifiJob | Wait-Job -Timeout 8 | Receive-Job -ErrorAction SilentlyContinue
+        Remove-Job $wifiJob -Force
+        $wifiProfiles | Where-Object { $_ -match "All User Profile" } | ForEach-Object {
+            $n      = ($_ -split ":", 2)[1].Trim()
+            $keyJob = Start-Job -ScriptBlock { param($p) netsh wlan show profile name="$p" key=clear 2>&1 } -ArgumentList $n
+            $keyOut = $keyJob | Wait-Job -Timeout 5 | Receive-Job -ErrorAction SilentlyContinue
+            Remove-Job $keyJob -Force
+            $key = $keyOut | Where-Object { $_ -match "Key Content" }
+            if ($key) { W-High "WiFi '$n': $(($key -split ':', 2)[1].Trim())" }
+        }
+    } catch { W-Info "Sem perfis WiFi ou netsh indisponivel" }
 }
 
 # ─── MODULO: SISTEMA ────────────────────────────────────────────────────────
@@ -331,8 +369,8 @@ function Invoke-SystemChecks {
 
     W-Sub "Informacoes do OS"
     try {
-        $os  = Get-CimInstance Win32_OperatingSystem
-        $cs  = Get-CimInstance Win32_ComputerSystem
+        $os  = if ($script:_OsInfo) { $script:_OsInfo } else { Get-CimInstance Win32_OperatingSystem -ErrorAction Stop }
+        $cs  = if ($script:_CsInfo) { $script:_CsInfo } else { Get-CimInstance Win32_ComputerSystem  -ErrorAction Stop }
         W-Info "OS        : $($os.Caption) Build $($os.BuildNumber)"
         W-Info "Versao    : $($os.Version)"
         W-Info "Arquit.   : $($os.OSArchitecture)"
@@ -351,14 +389,15 @@ function Invoke-SystemChecks {
 
     W-Sub "Hotfixes instalados (ultimos 15)"
     try {
-        $allHf = Get-HotFix
+        $allHf = if ($script:_HotFixes -ne $null) { @(Get-HotFix -ErrorAction SilentlyContinue) } else { @(Get-HotFix -ErrorAction Stop) }
         $hf    = $allHf | Sort-Object { try { [datetime]$_.InstalledOn } catch { [datetime]::MinValue } } -Descending | Select-Object -First 15
         $hf | ForEach-Object { W-Data "$($_.HotFixID)  $($_.Description)  $($_.InstalledOn)" }
 
         # HiveNightmare — busca no conjunto COMPLETO de KBs, nao apenas nos 15 recentes
         if ($null -ne $os -and [int]$os.BuildNumber -ge 19041) {
-            $kbHive = $allHf | Where-Object { $_.HotFixID -match "KB5004605|KB5003791|KB5004946|KB5004237" }
-            if (-not $kbHive) {
+            $hkSetLocal = $script:_HkSet
+            $kbHive = -not ($hkSetLocal.Contains("KB5004605") -or $hkSetLocal.Contains("KB5003791") -or $hkSetLocal.Contains("KB5004946") -or $hkSetLocal.Contains("KB5004237"))
+            if ($kbHive) {
                 W-High "HiveNightmare (CVE-2021-36934): patch nao detectado — SAM/SYSTEM podem estar legiveis via VSS"
             }
         }
@@ -794,16 +833,7 @@ function Invoke-NetworkChecks {
     } catch { W-Info "Erro firewall: $_" }
 
     W-Sub "Adaptadores wireless — perfis salvos (senhas)"
-    try {
-        $profiles = netsh wlan show profiles 2>&1 | Where-Object { $_ -match "All User Profile" }
-        foreach ($line in $profiles) {
-            $name = ($line -split ":", 2)[1].Trim()
-            $key  = netsh wlan show profile name="$name" key=clear 2>&1 | Where-Object { $_ -match "Key Content" }
-            if ($key) {
-                W-High "WiFi '$name' senha: $(($key -split ":", 2)[1].Trim())"
-            }
-        }
-    } catch { W-Info "Sem perfis WiFi ou netsh indisponivel" }
+    Invoke-WiFiScan
 }
 
 # ─── MODULO: SERVICOS ────────────────────────────────────────────────────────
@@ -1209,7 +1239,7 @@ function Invoke-CredsChecks {
     }
 
     W-Sub "Chaves SSH privadas"
-    Get-ChildItem "C:\Users\*\.ssh","C:\ProgramData\ssh" -ErrorAction SilentlyContinue |
+    Get-ChildItem "C:\Users\*\.ssh","C:\ProgramData\ssh" -Recurse -Force -File -ErrorAction SilentlyContinue |
         Where-Object { $_.Name -match "^id_|\.pem$|\.ppk$" -and $_.Name -notmatch "\.pub$" } |
         ForEach-Object { W-High "Chave SSH: $($_.FullName)" }
 
@@ -1247,19 +1277,7 @@ function Invoke-CredsChecks {
     }
 
     W-Sub "WiFi — senhas em texto claro"
-    try {
-        $wifiJob = Start-Job { netsh wlan show profiles 2>&1 }
-        $wifiProfiles = $wifiJob | Wait-Job -Timeout 8 | Receive-Job -ErrorAction SilentlyContinue
-        Remove-Job $wifiJob -Force
-        $wifiProfiles | Where-Object { $_ -match "All User Profile" } | ForEach-Object {
-            $n       = ($_ -split ":", 2)[1].Trim()
-            $keyJob  = Start-Job -ScriptBlock { param($p) netsh wlan show profile name="$p" key=clear 2>&1 } -ArgumentList $n
-            $keyOut  = $keyJob | Wait-Job -Timeout 5 | Receive-Job -ErrorAction SilentlyContinue
-            Remove-Job $keyJob -Force
-            $key = $keyOut | Where-Object { $_ -match "Key Content" }
-            if ($key) { W-High "WiFi '$n': $(($key -split ':', 2)[1].Trim())" }
-        }
-    } catch {}
+    Invoke-WiFiScan
 
     W-Sub "Kerberos tickets (klist)"
     try {
@@ -1502,22 +1520,29 @@ function Invoke-ADCSChecks {
                  ForEach-Object { $_.Properties["dNSHostName"][0] }
     if ($esc8Hosts) {
         # Disparar todas as requisicoes em paralelo (uma por CA) com timeout de 2s
+        # Mapear job -> hostname antes de Wait-Job para preservar o nome apos Remove-Job
+        $esc8JobMap = @{}
         $esc8Jobs = $esc8Hosts | ForEach-Object {
             $h = $_
-            Start-Job -ScriptBlock {
+            $j = Start-Job -ScriptBlock {
                 param($host_)
                 try {
                     $null = Invoke-WebRequest "http://$host_/certsrv/" -TimeoutSec 2 -UseBasicParsing -ErrorAction Stop
                     return $host_
                 } catch { return $null }
             } -ArgumentList $h
+            $esc8JobMap[$j.Id] = $h
+            $j
         }
-        $esc8Jobs | Wait-Job -Timeout 6 | Out-Null
+        $waitTimeout = [math]::Max(($esc8Hosts.Count * 2) + 2, 6)
+        $esc8Jobs | Wait-Job -Timeout $waitTimeout | Out-Null
         $esc8Jobs | ForEach-Object {
-            $result = Receive-Job $_ -ErrorAction SilentlyContinue
+            $jobId   = $_.Id
+            $host_   = $esc8JobMap[$jobId]
+            $result  = Receive-Job $_ -ErrorAction SilentlyContinue
             Remove-Job $_ -Force
             if ($result) { W-Crit "ESC8: Web Enrollment HTTP em http://$result/certsrv/ — vulneravel a NTLM relay" }
-            else          { W-Ok  "ESC8: http://$($_.Name)/certsrv/ nao acessivel" }
+            else          { W-Ok  "ESC8: http://$host_/certsrv/ nao acessivel" }
         }
     }
 
@@ -1579,7 +1604,10 @@ function Invoke-ADCSChecks {
         $s.SearchRoot = [ADSI]"LDAP://CN=OID,CN=Public Key Services,CN=Services,$configNC"
         $s.Filter = "(objectClass=msPKI-Enterprise-Oid)"
         $s.PropertiesToLoad.AddRange(@("displayName","msDS-OIDToGroupLink"))
-        $s.FindAll() | ForEach-Object {
+        $esc13Col = $s.FindAll()
+        $esc13Results = @($esc13Col)
+        $esc13Col.Dispose()
+        $esc13Results | ForEach-Object {
             $link = $_.Properties["msds-oidtogrouplink"]
             if ($link -and $link.Count -gt 0) {
                 W-Crit "ESC13: OID '$($_.Properties['displayname'][0])' linkado ao grupo: $($link[0]) — emitir cert dessa policy = membro do grupo"
@@ -2163,14 +2191,10 @@ function Invoke-ModernChecks {
 function Invoke-CVEChecks {
     W-Sec "CVE — Vulnerabilidades Conhecidas (2019-2026)"
 
-    # Coleta build do OS e KBs instalados uma vez
-    $osBuild = 0
-    try { $osBuild = [int]((Get-CimInstance Win32_OperatingSystem -ErrorAction Stop).BuildNumber) } catch {}
-    $hotfixes = @()
-    try { $hotfixes = @((Get-HotFix -ErrorAction Stop).HotFixID) } catch {}
-    $hkSet = [System.Collections.Generic.HashSet[string]]$hotfixes   # O(1) lookup
-    $inDomain = $false
-    try { $inDomain = (Get-CimInstance Win32_ComputerSystem -ErrorAction Stop).PartOfDomain } catch {}
+    # Reutiliza cache global — Get-HotFix e Win32_OperatingSystem ja foram coletados na inicializacao
+    $osBuild  = if ($script:_OsInfo) { try { [int]$script:_OsInfo.BuildNumber } catch { 0 } } else { 0 }
+    $hkSet    = $script:_HkSet
+    $inDomain = Test-Domain
 
     # Guard: se build nao detectado (0), pular checks dependentes de build — evita falso positivo
     $buildKnown = ($osBuild -gt 0)
