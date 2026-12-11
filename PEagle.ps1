@@ -116,7 +116,7 @@ function Set-RestrictiveAcl {
 if ($OutputFile -ne "") {
     Assert-SafeOutputPath $OutputFile
     if ($OutputFormat -eq "Text") {
-        Start-Transcript -Path $OutputFile | Out-Null
+        Start-Transcript -Path $OutputFile -Append | Out-Null
         Set-RestrictiveAcl $OutputFile
     }
 }
@@ -959,7 +959,10 @@ function Invoke-ServicesChecks {
     try {
         $pathDirs = $env:PATH -split ";"
         foreach ($dir in $pathDirs) {
-            if ($dir -and (Test-Path $dir) -and (Find-WritablePath $dir)) {
+            if (-not $dir) { continue }
+            if (-not (Test-Path $dir -ErrorAction SilentlyContinue)) {
+                W-High "Diretorio PATH inexistente (phantom hijack): $dir — crie-o e plante DLL maliciosa"
+            } elseif (Find-WritablePath $dir) {
                 W-High "Diretorio PATH gravavel (DLL hijacking): $dir"
             }
         }
@@ -1812,9 +1815,9 @@ function Invoke-ADChecks {
     try {
         $sysvol = "\\$($domain.Name)\SYSVOL\$($domain.Name)\Policies"
         if (Test-Path $sysvol) {
-            Get-ChildItem $sysvol -Recurse -Include "Groups.xml","Services.xml","Scheduledtasks.xml","Printers.xml","Datasources.xml" |
+            Get-ChildItem $sysvol -Recurse -Include "Groups.xml","Services.xml","Scheduledtasks.xml","Printers.xml","Datasources.xml" -ErrorAction SilentlyContinue |
             ForEach-Object {
-                $content = Get-Content $_.FullName
+                $content = Get-Content $_.FullName -ErrorAction SilentlyContinue
                 $hits    = $content | Where-Object { $_ -match "cpassword=" -and $_ -notmatch 'cpassword=""' }
                 if ($hits) {
                     W-Crit "cpassword (GPP) em $($_.FullName):"
@@ -1832,13 +1835,15 @@ function Invoke-ADChecks {
             $s = New-Object System.DirectoryServices.DirectorySearcher
             $s.SearchRoot = [ADSI]"LDAP://$domainDN"
             $s.Filter = "(&(objectCategory=group)(name=$gn))"
-            $r = $s.FindOne()
+            $r = $null
+            try { $r = $s.FindOne() } finally { $s.Dispose() }
             if ($r) {
                 $ge = $r.GetDirectoryEntry()
                 $ge.ObjectSecurity.Access | Where-Object {
                     $myIds -contains $_.IdentityReference.Value -and
                     $_.ActiveDirectoryRights -match "GenericAll|WriteDacl|WriteOwner|GenericWrite"
                 } | ForEach-Object { W-Crit "ACL PERIGOSA: conta atual tem '$($_.ActiveDirectoryRights)' sobre '$gn'" }
+                $ge.Dispose()
             }
         }
     } catch { W-Info "Erro ACLs AD: $_" }
@@ -1978,7 +1983,7 @@ function Invoke-ContainersChecks {
     W-Sub "Ambiente virtualizado"
     try {
         $bios = Get-CimInstance Win32_BIOS
-        $cs   = Get-CimInstance Win32_ComputerSystem
+        $cs   = if ($script:_CsInfo) { $script:_CsInfo } else { Get-CimInstance Win32_ComputerSystem }
         $str  = "$($bios.SMBIOSBIOSVersion) $($cs.Model) $($cs.Manufacturer)"
         $match = @("VBOX","VMWARE","VIRTUAL","HYPER-V","KVM","XEN","QEMU","BOCHS","INNOTEK") | Where-Object { $str -match $_ }
         if ($match) { W-Info "VM detectada: $($cs.Manufacturer) / $($cs.Model)" }
@@ -2189,9 +2194,13 @@ function Invoke-ModernChecks {
 
     W-Sub "Tokens de acesso — grupos de alto privilegio"
     try {
+        $groupLines = $whoamiAll | Where-Object { $_ -match "\\|S-1-" }
         @("S-1-5-32-544","S-1-5-18","Domain Admins","Enterprise Admins","Schema Admins","Backup Operators","Print Operators") |
         ForEach-Object {
-            if ($whoamiAll -match $_) { W-High "Token: membro de grupo privilegiado: $_" }
+            $pat = $_
+            if ($groupLines | Where-Object { $_ -match [regex]::Escape($pat) }) {
+                W-High "Token: membro de grupo privilegiado: $pat"
+            }
         }
     } catch {}
 
@@ -2542,8 +2551,10 @@ Write-Host ""
 
 # Findings agrupados por secao
 if ($totalFindings -gt 0) {
+    $secOrder = @{ "CVE"=0; "SISTEMA"=1; "SERVICOS"=2; "AD"=3; "ADCS"=4 }
     $sections = $script:Findings | Group-Object Section | Sort-Object {
-        switch ($_.Name) { "CVE"{0} "SISTEMA"{1} "SERVICOS"{2} "AD"{3} "ADCS"{4} default{5} }
+        $idx = $secOrder[$_.Name]
+        if ($idx -ne $null) { $idx } else { 99 }
     }
     foreach ($sec in $sections) {
         $critC = ($sec.Group | Where-Object { $_.Severity -eq "CRITICAL" }).Count
