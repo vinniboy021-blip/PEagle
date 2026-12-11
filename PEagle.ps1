@@ -117,7 +117,7 @@ if ($OutputFile -ne "") {
     Assert-SafeOutputPath $OutputFile
     if ($OutputFormat -eq "Text") {
         Start-Transcript -Path $OutputFile -Append | Out-Null
-        Set-RestrictiveAcl $OutputFile
+        # ACL aplicada apenas apos Stop-Transcript — arquivo ainda aberto aqui
     }
 }
 
@@ -132,7 +132,7 @@ try {
 # apareçam em Event ID 4104 que e acessivel por administradores de SIEM/DFIR
 function Protect-SensitiveValue {
     param([string]$Value)
-    if ($script:SBLActive -and $Value -match "(?i)(password|passwd|pwd|secret|token|key|credential)\s*=\s*\S|^[A-Za-z0-9+/]{20,}={0,2}$") {
+    if ($script:SBLActive -and $Value -match "(?i)(password|passwd|pwd|secret|token|key|credential)\s*=\s*\S|(?<=[=:\s])[A-Za-z0-9+/]{20,}={0,2}") {
         return ($Value -replace '(?i)(password|passwd|pwd|secret|token|key|credential)\s*=\s*\S+', '$1=***REDACTED***') -replace '(?<=[=:\s])[A-Za-z0-9+/]{20,}={0,2}', '***REDACTED***'
     }
     return $Value
@@ -288,21 +288,25 @@ function Find-WritablePath {
         # Nome completamente aleatorio sem prefixo fixo — evita IoC detectavel por EDR
         $tmpName = [System.IO.Path]::GetRandomFileName() + [System.IO.Path]::GetRandomFileName()
         $tmp     = Join-Path $Path $tmpName
+        $fs      = $null
         try {
             # FileMode::CreateNew falha se o arquivo ja existir (evita TOCTOU via race de criacao)
             $fs = [System.IO.File]::Open($tmp, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
-            $fs.Close()
+            return $true
+        } catch { return $false } finally {
+            if ($fs) { $fs.Close() }
             # Verificar que o arquivo criado nao e um symlink antes de deletar (evita TOCTOU na delecao)
             $created = Get-Item $tmp -ErrorAction SilentlyContinue
             if ($created -and -not $created.LinkType) { Remove-Item $tmp -Force -ErrorAction SilentlyContinue }
-            return $true
-        } catch { return $false }
+        }
     } else {
+        $fs = $null
         try {
             $fs = [System.IO.File]::Open($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Write, [System.IO.FileShare]::ReadWrite)
-            $fs.Close()
             return $true
-        } catch { return $false }
+        } catch { return $false } finally {
+            if ($fs) { $fs.Close() }
+        }
     }
 }
 
@@ -390,7 +394,7 @@ function Invoke-SystemChecks {
 
     W-Sub "Hotfixes instalados (ultimos 15)"
     try {
-        $allHf = if ($script:_HotFixObjs.Count -gt 0) { $script:_HotFixObjs } else { @(Get-HotFix -ErrorAction Stop) }
+        $allHf = if ($null -ne $script:_HotFixObjs) { $script:_HotFixObjs } else { @(Get-HotFix -ErrorAction Stop) }
         $hf    = $allHf | Sort-Object { try { [datetime]$_.InstalledOn } catch { [datetime]::MinValue } } -Descending | Select-Object -First 15
         $hf | ForEach-Object { W-Data "$($_.HotFixID)  $($_.Description)  $($_.InstalledOn)" }
 
@@ -2613,5 +2617,7 @@ if ($OutputFormat -eq "Json" -or $OutputFormat -eq "Csv") {
     }
 } elseif ($OutputFile -ne "") {
     try { Stop-Transcript | Out-Null } catch {}
+    # ACL aplicada aqui — apos fechar o transcript, arquivo nao esta mais aberto
+    Set-RestrictiveAcl $OutputFile
     Write-Host "  Output: $OutputFile" -ForegroundColor Green
 }
