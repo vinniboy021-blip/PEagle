@@ -797,7 +797,7 @@ function Invoke-NetworkChecks {
 
     W-Sub "Hosts file"
     try {
-        $hostsLines = Get-Content "C:\Windows\System32\drivers\etc\hosts" | Where-Object { $_ -notmatch "^#" -and $_ -match "\S" }
+        $hostsLines = Get-Content "C:\Windows\System32\drivers\etc\hosts" -ErrorAction Stop | Where-Object { $_ -notmatch "^#" -and $_ -match "\S" }
         $hostsLines | ForEach-Object { W-Data $_ }
         $suspicious = $hostsLines | Where-Object { $_ -match "google|microsoft|windows|defender|update" }
         if ($suspicious) {
@@ -1120,7 +1120,8 @@ function Invoke-CredsChecks {
     Get-UserProfiles | ForEach-Object {
         $hist = "$($_.FullName)\AppData\Roaming\Microsoft\Windows\PowerShell\PSReadLine\ConsoleHost_history.txt"
         if (Test-Path $hist) {
-            $lines = Get-Content $hist
+            $lines = Get-Content $hist -ErrorAction SilentlyContinue
+            if ($null -eq $lines) { return }
             $hits  = $lines | Where-Object { $_ -match "password|passwd|pwd|secret|token|key|credential|iex|downloadstring|webclient|bypass|encode|net use|runas" }
             if ($hits) {
                 W-High "PS History hits em $($_.Name):"
@@ -1224,7 +1225,7 @@ function Invoke-CredsChecks {
             W-High "$($_.N) Login Data: $($_.P) ($sz KB) — use SharpChrome/HackBrowserData"
         }
     }
-    Get-ChildItem "$env:APPDATA\Mozilla\Firefox\Profiles" -Directory | ForEach-Object {
+    Get-ChildItem "$env:APPDATA\Mozilla\Firefox\Profiles" -Directory -ErrorAction SilentlyContinue | ForEach-Object {
         $lj = "$($_.FullName)\logins.json"
         if (Test-Path $lj) {
             try { $cnt = (Get-Content $lj | ConvertFrom-Json).logins.Count; W-High "Firefox: $cnt creds — $lj" }
@@ -1633,9 +1634,15 @@ function Invoke-ADCSChecks {
         $s.SearchRoot = [ADSI]"LDAP://CN=OID,CN=Public Key Services,CN=Services,$configNC"
         $s.Filter = "(objectClass=msPKI-Enterprise-Oid)"
         $s.PropertiesToLoad.AddRange(@("displayName","msDS-OIDToGroupLink"))
-        $esc13Col = $s.FindAll()
-        $esc13Results = @($esc13Col)
-        $esc13Col.Dispose()
+        $esc13Col     = $null
+        $esc13Results = @()
+        try {
+            $esc13Col     = $s.FindAll()
+            $esc13Results = @($esc13Col)
+        } finally {
+            if ($esc13Col) { $esc13Col.Dispose() }
+            $s.Dispose()
+        }
         $esc13Results | ForEach-Object {
             $link = $_.Properties["msds-oidtogrouplink"]
             if ($link -and $link.Count -gt 0) {

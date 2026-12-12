@@ -218,6 +218,16 @@ Describe "Protect-SensitiveValue — mascaramento de credenciais" {
         $result = Protect-SensitiveValue "AWS Key: $awsKey"
         Assert-Contains $result $awsKey "AWS key NAO deve ser mascarada quando SBL inativo"
     }
+
+    It "Mascara token Base64 embutido no meio de string composta quando SBL ativo" {
+        $script:SBLActive = $true
+        # Token JWT base64 no meio de mensagem — antes da correcao as ancoras ^$ impediam o match
+        $token = "eyJhbGciOiJSUzI1NiJ9abcdefghijklmnop"
+        $result = Protect-SensitiveValue "Token de acesso: $token"
+        Assert-Contains $result "***REDACTED***" "Token no meio da string deve ser mascarado"
+        Assert-NotContains $result $token "Token nao deve aparecer apos mascaramento"
+        $script:SBLActive = $false
+    }
 }
 
 Describe "W-Crit / W-High / W-Med — contadores e Findings" {
@@ -308,6 +318,20 @@ Describe "Find-WritablePath — deteccao de diretorios gravaveis" {
             Assert-False $r "Arquivo readonly deve retornar false"
         } finally {
             [System.IO.File]::SetAttributes($f, [System.IO.FileAttributes]::Normal)
+            Remove-Item $f -Force -ErrorAction SilentlyContinue
+        }
+    }
+
+    It "Retorna false para arquivo aberto em modo exclusivo por outro processo" {
+        $f = [System.IO.Path]::GetTempFileName()
+        $lock = $null
+        try {
+            # Segurar o arquivo com FileShare::None — simula processo que tem o arquivo aberto exclusivamente
+            $lock = [System.IO.File]::Open($f, [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
+            $r = Find-WritablePath $f
+            Assert-False $r "Arquivo travado em exclusivo deve retornar false"
+        } finally {
+            if ($lock) { $lock.Close() }
             Remove-Item $f -Force -ErrorAction SilentlyContinue
         }
     }
