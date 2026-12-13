@@ -1,6 +1,6 @@
 ﻿<#
 .SYNOPSIS
-    PEagle v2.5 — Enumeracao completa de Windows para Privilege Escalation
+    PEagle v2.6 — Enumeracao completa de Windows para Privilege Escalation
     Autossuficiente: zero dependencias externas. Apenas PowerShell 5.1+.
 
 .DESCRIPTION
@@ -22,6 +22,7 @@
       CVE         — 38 CVEs com validacao de OS build (BlueKeep, SMBGhost, Zerologon,
                     PrintNightmare, HiveNightmare, Follina, noPac, Certifried, MSMQ,
                     AFD.sys, CLFS EoP, Hyper-V VSP, MMC bypass e outros 2019-2026)
+      Cloud       — AWS/Azure/GCP: env vars, CLI creds, IMDS, Terraform state
       All         — Todos os modulos em sequencia (contadores unificados)
 
     PARAMETROS:
@@ -29,6 +30,8 @@
       -OutputFile   Caminho para arquivo de saida
       -OutputFormat Text|Json|Csv  (Text = transcript, Json/Csv = findings estruturados)
       -Fast         Pula checks lentos (COM 300 amostras, enum completa de software)
+    -Compare      Caminho para JSON anterior — imprime diff de findings (novo vs corrigido)
+    -OutputFormat Html — relatorio HTML interativo com filtros por severidade/secao
 
     SAIDA JSON/CSV inclui: Severity, Section, Check, Message, Timestamp (ISO 8601)
 
@@ -59,19 +62,20 @@
     powershell -ep bypass -File PEagle.ps1 -Module Creds -OutputFormat Csv -OutputFile C:\creds.csv
 
 .NOTES
-    Versao  : 2.5
-    Data    : 2026-12-09
+    Versao  : 2.6
+    Data    : 2026-12-13
     Requer  : PowerShell 5.1+ (PS7 recomendado)
     Privs   : Usuario comum (checks privilegiados sao pulados automaticamente)
     Lab     : docker run --rm peagle-lab  (144 testes, 0 falhas)
 #>
 param(
-    [ValidateSet("All","System","Network","Services","Creds","AD","ADCS","Containers","Modern","CVE")]
+    [ValidateSet("All","System","Network","Services","Creds","AD","ADCS","Containers","Modern","CVE","Cloud")]
     [string]$Module = "All",
     [string]$OutputFile = "",
-    [ValidateSet("Text","Json","Csv")]
+    [ValidateSet("Text","Json","Csv","Html")]
     [string]$OutputFormat = "Text",
-    [switch]$Fast   # Pula checks lentos: COM 300 amostras, icacls full scan, software enum completa
+    [switch]$Fast,       # Pula checks lentos: COM 300 amostras, icacls full scan, software enum completa
+    [string]$Compare=""  # Caminho para JSON anterior — imprime diff de findings
 )
 
 Set-StrictMode -Off
@@ -180,7 +184,7 @@ function W-Banner {
     Write-Host "       | |   | |____  / ____ \| |__| |/ /    " -ForegroundColor Yellow
     Write-Host "       |_|   |______||_/    \_\______/_/     " -ForegroundColor Red
     Write-Host "                                             " -ForegroundColor DarkCyan
-    Write-Host ("  {0,-$W}" -f "  PEagle v2.5  |  Windows Privilege Escalation Enumeration") -ForegroundColor Cyan
+    Write-Host ("  {0,-$W}" -f "  PEagle v2.6  |  Windows Privilege Escalation Enumeration") -ForegroundColor Cyan
     Write-Host "  $line" -ForegroundColor DarkCyan
     Write-Host ""
 
@@ -1975,6 +1979,86 @@ function Invoke-ADChecks {
             }
         }
     } catch { W-Info "Erro noPac check: $_" }
+
+    W-Sub "LAPS — Local Administrator Password Solution"
+    try {
+        # LAPS v1: ms-Mcs-AdmPwdExpirationTime no schema; LAPS v2: msLAPS-PasswordExpirationTime
+        $schemaNC  = ([ADSI]"LDAP://RootDSE").schemaNamingContext[0]
+        $lapsV1    = ([ADSI]"LDAP://CN=ms-Mcs-AdmPwd,$schemaNC" ).distinguishedName
+        $lapsV2    = ([ADSI]"LDAP://CN=msLAPS-Password,$schemaNC").distinguishedName
+
+        $hasLapsV1 = [bool]($lapsV1 -and $lapsV1 -ne "")
+        $hasLapsV2 = [bool]($lapsV2 -and $lapsV2 -ne "")
+
+        if (-not $hasLapsV1 -and -not $hasLapsV2) {
+            W-High "LAPS nao instalado no schema AD — senhas de admin local provavelmente identicas em todas as maquinas"
+        } else {
+            $ver = if ($hasLapsV2) { "v2 (Windows LAPS)" } elseif ($hasLapsV1) { "v1 (Legacy LAPS)" } else { "" }
+            W-Ok "LAPS $ver presente no schema"
+
+            # Maquinas SEM LAPS configurado (ms-Mcs-AdmPwdExpirationTime ausente/nulo)
+            $lapsAttr = if ($hasLapsV2) { "msLAPS-PasswordExpirationTime" } else { "ms-Mcs-AdmPwdExpirationTime" }
+            $noLaps = LDAP-Search "(&(objectCategory=computer)(!(${lapsAttr}=*)))" @("cn","dNSHostName") 500
+            if ($noLaps.Count -gt 0) {
+                W-Med "LAPS configurado mas $($noLaps.Count) computador(es) sem LAPS:"
+                $noLaps | Select-Object -First 10 | ForEach-Object {
+                    W-Data "$($_.Properties['cn'][0])"
+                }
+            }
+            # Verificar se conta atual pode ler senha LAPS de alguma maquina
+            $readable = LDAP-Search "(&(objectCategory=computer)(${lapsAttr}=*))" @("cn",$lapsAttr) 50
+            $readable | ForEach-Object {
+                $exp = $_.Properties[$lapsAttr.ToLower()]
+                if ($exp -and $exp.Count -gt 0 -and $exp[0]) {
+                    W-Crit "Conta atual pode ler LAPS de: $($_.Properties['cn'][0]) — senha expira $($exp[0])"
+                }
+            }
+        }
+    } catch { W-Info "Erro LAPS: $_" }
+
+    W-Sub "AD Tiering — separacao Tier 0 / 1 / 2"
+    try {
+        # Tier 0 = Domain Admins / Enterprise Admins / Schema Admins / krbtgt
+        $tier0Groups = @("Domain Admins","Enterprise Admins","Schema Admins","Administrators")
+        $tier0Members = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+        $tier0Groups | ForEach-Object {
+            $r = LDAP-Search "(&(objectCategory=group)(name=$_))" @("member")
+            $r | ForEach-Object {
+                $_.Properties["member"] | ForEach-Object { $tier0Members.Add($_) | Out-Null }
+            }
+        }
+
+        # Verificar se admins Tier 0 tambem aparecem como admins locais em workstations (via GPO/AdminSDHolder)
+        $tier0Accounts = LDAP-Search "(&(objectCategory=person)(adminCount=1))" @("sAMAccountName","lastLogon","userAccountControl")
+        $enabledTier0 = $tier0Accounts | Where-Object {
+            $uac = try { [int64]$_.Properties["useraccountcontrol"][0] } catch { 0 }
+            -not ($uac -band 2)   # bit 2 = disabled
+        }
+        W-Info "Contas Tier 0 (adminCount=1) ativas: $($enabledTier0.Count)"
+
+        # Contas Tier 0 com logon recente em maquinas fora do Tier 0 (via lastLogon)
+        # Heuristica: conta de DA com logon nos ultimos 30 dias em horario comercial = possivel uso em workstation
+        $recent = $enabledTier0 | Where-Object {
+            $ll = try { [int64]$_.Properties["lastlogon"][0] } catch { 0 }
+            $ll -gt 0 -and ([datetime]::FromFileTime($ll)) -gt (Get-Date).AddDays(-30)
+        }
+        if ($recent.Count -gt 0) {
+            W-High "Contas Tier 0 com logon recente (<30d) — risco de exposicao de credenciais fora de PAW:"
+            $recent | Select-Object -First 5 | ForEach-Object {
+                $ll = [datetime]::FromFileTime([int64]$_.Properties["lastlogon"][0])
+                W-Data "$($_.Properties['samaccountname'][0]) — ultimo logon: $($ll.ToString('yyyy-MM-dd HH:mm'))"
+            }
+        } else { W-Ok "Nenhuma conta Tier 0 com logon nos ultimos 30 dias" }
+
+        # Verificar se existe OU de Tier separada (sinal de tiering implementado)
+        $tierOU = LDAP-Search "(&(objectCategory=organizationalUnit)(|(name=Tier0)(name=Tier 0)(name=PAW)(name=Privileged)))" @("distinguishedName")
+        if ($tierOU.Count -gt 0) {
+            W-Ok "OUs de Tier/PAW encontradas ($($tierOU.Count)) — modelo de tiering detectado"
+            $tierOU | Select-Object -First 3 | ForEach-Object { W-Data $_.Properties["distinguishedname"][0] }
+        } else {
+            W-Med "Nenhuma OU de Tier/PAW detectada — modelo de tiering AD possivelmente ausente"
+        }
+    } catch { W-Info "Erro AD Tiering: $_" }
 }
 
 # ─── MODULO: CONTAINERS ──────────────────────────────────────────────────────
@@ -2504,6 +2588,154 @@ function Invoke-CVEChecks {
     Write-Host ("  [INFO] Hotfixes instalados: {0} | Build OS: {1}" -f $hotfixes.Count, $osBuild) -ForegroundColor DarkGray
 }
 
+# ─── MODULO: CLOUD ───────────────────────────────────────────────────────────
+
+function Invoke-CloudChecks {
+    W-Sec "CLOUD — AWS / Azure / GCP / Docker metadata"
+
+    W-Sub "Variaveis de ambiente — credenciais cloud"
+    $cloudEnvKeys = @(
+        "AWS_ACCESS_KEY_ID","AWS_SECRET_ACCESS_KEY","AWS_SESSION_TOKEN","AWS_PROFILE",
+        "AZURE_CLIENT_ID","AZURE_CLIENT_SECRET","AZURE_TENANT_ID","AZURE_SUBSCRIPTION_ID",
+        "GOOGLE_APPLICATION_CREDENTIALS","CLOUDSDK_CORE_PROJECT",
+        "ARM_CLIENT_SECRET","ARM_ACCESS_KEY",
+        "DIGITALOCEAN_TOKEN","TF_VAR_","VAULT_TOKEN"
+    )
+    $found = $false
+    Get-ChildItem Env: -ErrorAction SilentlyContinue | ForEach-Object {
+        $n = $_.Name; $v = $_.Value
+        $match = $cloudEnvKeys | Where-Object { $n -like "*$_*" -or $n -eq $_ }
+        if ($match) {
+            $found = $true
+            if ($n -match "SECRET|KEY|TOKEN|PASSWORD" -and $v.Length -gt 4) {
+                W-Crit "Credencial cloud em env: $n = $($v.Substring(0,[math]::Min(6,$v.Length)))***"
+            } else {
+                W-High "Config cloud em env: $n = $v"
+            }
+        }
+    }
+    if (-not $found) { W-Ok "Nenhuma credencial cloud em variaveis de ambiente" }
+
+    W-Sub "AWS CLI — credenciais e configuracao"
+    Get-UserProfiles | ForEach-Object {
+        $awsCreds = "$($_.FullName)\.aws\credentials"
+        $awsCfg   = "$($_.FullName)\.aws\config"
+        if (Test-Path $awsCreds -ErrorAction SilentlyContinue) {
+            W-Crit "AWS credentials file: $awsCreds"
+            Get-Content $awsCreds -ErrorAction SilentlyContinue |
+                Where-Object { $_ -match "aws_access_key_id|aws_secret_access_key|aws_session_token" } |
+                ForEach-Object { W-Data $_ }
+        }
+        if (Test-Path $awsCfg -ErrorAction SilentlyContinue) {
+            W-High "AWS config: $awsCfg"
+            Get-Content $awsCfg -ErrorAction SilentlyContinue |
+                Where-Object { $_ -match "role_arn|source_profile|credential_process" } |
+                ForEach-Object { W-Data $_ }
+        }
+    }
+
+    W-Sub "Azure CLI — tokens e perfis"
+    Get-UserProfiles | ForEach-Object {
+        $azProfile = "$($_.FullName)\.azure\azureProfile.json"
+        $azTokens  = "$($_.FullName)\.azure\msal_token_cache.json"
+        $azOld     = "$($_.FullName)\.azure\accessTokens.json"
+        if (Test-Path $azProfile -ErrorAction SilentlyContinue) {
+            W-High "Azure CLI profile: $azProfile"
+            try {
+                $p = Get-Content $azProfile -ErrorAction Stop | ConvertFrom-Json
+                $p.subscriptions | ForEach-Object { W-Data "Sub: $($_.name) [$($_.id)] — $($_.state)" }
+            } catch {}
+        }
+        if (Test-Path $azTokens -ErrorAction SilentlyContinue) {
+            W-Crit "Azure MSAL token cache (tokens de acesso): $azTokens"
+        }
+        if (Test-Path $azOld -ErrorAction SilentlyContinue) {
+            W-Crit "Azure legacy accessTokens.json (tokens em texto claro): $azOld"
+        }
+    }
+
+    W-Sub "GCP — service account keys e gcloud config"
+    Get-UserProfiles | ForEach-Object {
+        $gcpCreds = "$($_.FullName)\AppData\Roaming\gcloud\credentials.db"
+        $gcpCfg   = "$($_.FullName)\AppData\Roaming\gcloud\configurations\config_default"
+        $gcpSvc   = "$($_.FullName)\AppData\Roaming\gcloud\application_default_credentials.json"
+        if (Test-Path $gcpSvc  -ErrorAction SilentlyContinue) { W-Crit "GCP application_default_credentials: $gcpSvc" }
+        if (Test-Path $gcpCreds -ErrorAction SilentlyContinue) { W-High "GCP credentials DB: $gcpCreds" }
+        if (Test-Path $gcpCfg  -ErrorAction SilentlyContinue) {
+            W-High "GCP config: $gcpCfg"
+            Get-Content $gcpCfg -ErrorAction SilentlyContinue | ForEach-Object { W-Data $_ }
+        }
+    }
+    # Service account JSON files em diretorios comuns
+    @("C:\","C:\ProgramData","$env:USERPROFILE","$env:APPDATA") | ForEach-Object {
+        Get-ChildItem $_ -Filter "*.json" -ErrorAction SilentlyContinue |
+            Where-Object { $_.Length -lt 10KB } |
+            ForEach-Object {
+                try {
+                    $j = Get-Content $_.FullName -ErrorAction Stop | ConvertFrom-Json
+                    if ($j.type -eq "service_account" -and $j.private_key) {
+                        W-Crit "GCP service account key: $($_.FullName) (project: $($j.project_id))"
+                    }
+                } catch {}
+            }
+    }
+
+    W-Sub "IMDS — endpoint de metadata cloud (169.254.169.254)"
+    try {
+        # IMDSv1 sem token = credenciais IAM expostas sem autenticacao (AWS)
+        $imdsJob = Start-Job {
+            try {
+                $r = Invoke-WebRequest "http://169.254.169.254/latest/meta-data/" -TimeoutSec 2 -UseBasicParsing -ErrorAction Stop
+                return "AWS:$($r.StatusCode)"
+            } catch {}
+            try {
+                $r = Invoke-WebRequest "http://169.254.169.254/metadata/instance?api-version=2021-02-01" `
+                    -Headers @{"Metadata"="true"} -TimeoutSec 2 -UseBasicParsing -ErrorAction Stop
+                return "Azure:$($r.StatusCode)"
+            } catch {}
+            try {
+                $r = Invoke-WebRequest "http://169.254.169.254/computeMetadata/v1/" `
+                    -Headers @{"Metadata-Flavor"="Google"} -TimeoutSec 2 -UseBasicParsing -ErrorAction Stop
+                return "GCP:$($r.StatusCode)"
+            } catch {}
+            return $null
+        }
+        $imdsResult = $imdsJob | Wait-Job -Timeout 8 | Receive-Job -ErrorAction SilentlyContinue
+        Remove-Job $imdsJob -Force
+        if ($imdsResult) {
+            $cloud = ($imdsResult -split ":")[0]
+            W-Crit "IMDS acessivel ($cloud) — endpoint de metadata responde sem autenticacao IMDSv2"
+            W-Hint "curl http://169.254.169.254/latest/meta-data/iam/security-credentials/ (AWS sem IMDSv2)"
+        } else { W-Ok "IMDS 169.254.169.254 nao acessivel (ou IMDSv2 requerido)" }
+    } catch { W-Info "Erro IMDS: $_" }
+
+    W-Sub "Terraform / Pulumi / Ansible — state files com credenciais"
+    $tfPatterns = @("*.tfstate","*.tfvars","terraform.tfvars","*.auto.tfvars")
+    @("C:\","$env:USERPROFILE","$env:APPDATA","$env:LOCALAPPDATA") | ForEach-Object {
+        $base = $_
+        $tfPatterns | ForEach-Object {
+            Get-ChildItem $base -Filter $_ -Recurse -Depth 4 -ErrorAction SilentlyContinue |
+                Where-Object { $_.Length -lt 5MB } | Select-Object -First 3 |
+                ForEach-Object {
+                    W-High "Terraform state/vars: $($_.FullName)"
+                    try {
+                        $j = Get-Content $_.FullName -ErrorAction Stop | ConvertFrom-Json
+                        # tfstate pode conter outputs com senhas
+                        if ($j.outputs) {
+                            $j.outputs.PSObject.Properties | Where-Object { $_.Name -match "password|secret|key|token" } |
+                                ForEach-Object { W-Crit "tfstate output sensivel: $($_.Name)" }
+                        }
+                    } catch {}
+                }
+        }
+    }
+    # Pulumi
+    Get-UserProfiles | ForEach-Object {
+        $pulumiCreds = "$($_.FullName)\.pulumi\credentials.json"
+        if (Test-Path $pulumiCreds -ErrorAction SilentlyContinue) { W-Crit "Pulumi credentials: $pulumiCreds" }
+    }
+}
+
 # ─── MAIN ─────────────────────────────────────────────────────────────────────
 
 W-Banner
@@ -2518,6 +2750,7 @@ switch ($Module) {
     "Containers" { Invoke-ContainersChecks }
     "Modern"     { Invoke-ModernChecks }
     "CVE"        { Invoke-CVEChecks }
+    "Cloud"      { Invoke-CloudChecks }
     "All" {
         # Execucao sequencial garante contadores consolidados no resumo executivo
         Invoke-SystemChecks
@@ -2529,6 +2762,7 @@ switch ($Module) {
         Invoke-ContainersChecks
         Invoke-ModernChecks
         Invoke-CVEChecks
+        Invoke-CloudChecks
     }
 }
 
@@ -2586,6 +2820,84 @@ if ($totalFindings -gt 0) {
     Write-Host ""
 }
 
+# ─── PRIVESC-PATH — cadeia de exploracao automatica ─────────────────────────
+if ($totalFindings -gt 0) {
+    # Regras: cada regra define um conjunto de patterns nos findings que, combinados,
+    # formam uma cadeia viavel ate SYSTEM. Pontuacao = soma de severidades dos nos.
+    $chains = @(
+        @{
+            Name  = "Token Abuse → SYSTEM"
+            Steps = @("SeImpersonatePrivilege","SeAssignPrimaryTokenPrivilege")
+            Tool  = "PrintSpoofer.exe -i -c cmd  |  GodPotato.exe -cmd 'cmd /c whoami'"
+        },
+        @{
+            Name  = "SeDebugPrivilege → LSASS dump → PTH"
+            Steps = @("SeDebugPrivilege")
+            Tool  = ".\mimikatz.exe 'privilege::debug' 'sekurlsa::logonpasswords' exit"
+        },
+        @{
+            Name  = "AlwaysInstallElevated → SYSTEM via MSI"
+            Steps = @("AlwaysInstallElevated ATIVO")
+            Tool  = "msfvenom -p windows/x64/shell_reverse_tcp ... -f msi > s.msi ; msiexec /quiet /i s.msi"
+        },
+        @{
+            Name  = "Servico gravavel → substituicao de binario → SYSTEM"
+            Steps = @("servico.*path gravavel","servico.*unquoted")
+            Tool  = "sc stop <svc> ; copy payload.exe <path> ; sc start <svc>"
+        },
+        @{
+            Name  = "SeBackupPrivilege → dump SAM/NTDS → cracking"
+            Steps = @("SeBackupPrivilege")
+            Tool  = "reg save HKLM\SAM sam.hive ; reg save HKLM\SYSTEM sys.hive ; impacket-secretsdump"
+        },
+        @{
+            Name  = "ESC1/ESC8 (ADCS) → certificado arbitrario → Domain Admin"
+            Steps = @("ESC1","ESC8")
+            Tool  = "Certify.exe request /ca:... /template:... ; Rubeus.exe asktgt /certificate:..."
+        },
+        @{
+            Name  = "IMDS sem IMDSv2 → credenciais IAM → pivot AWS"
+            Steps = @("IMDS acessivel")
+            Tool  = "curl http://169.254.169.254/latest/meta-data/iam/security-credentials/<role>"
+        },
+        @{
+            Name  = "PATH phantom dir → DLL plant → code exec como outro usuario"
+            Steps = @("phantom hijack")
+            Tool  = "mkdir <phantom-dir> ; copy malicious.dll <phantom-dir>\<legit>.dll"
+        }
+    )
+
+    $matchedChains = @()
+    foreach ($chain in $chains) {
+        $hits = @()
+        foreach ($step in $chain.Steps) {
+            $match = $script:Findings | Where-Object { $_.Message -match $step -or $_.Check -match $step }
+            if ($match) { $hits += $match | Select-Object -First 1 }
+        }
+        if ($hits.Count -gt 0) {
+            $score = ($hits | ForEach-Object {
+                switch ($_.Severity) { "CRITICAL"{3} "HIGH"{2} "MEDIUM"{1} default{0} }
+            } | Measure-Object -Sum).Sum
+            $matchedChains += [PSCustomObject]@{ Name=$chain.Name; Score=$score; Tool=$chain.Tool; Hits=$hits }
+        }
+    }
+
+    if ($matchedChains.Count -gt 0) {
+        Write-Host ""
+        Write-Host "  $line" -ForegroundColor DarkCyan
+        Write-Host "  PRIVESC-PATH — CADEIAS DE EXPLORACAO DETECTADAS" -ForegroundColor Red
+        Write-Host "  $line" -ForegroundColor DarkCyan
+        $matchedChains | Sort-Object Score -Descending | ForEach-Object {
+            Write-Host ""
+            Write-Host ("  [CHAIN] {0}  (score: {1})" -f $_.Name, $_.Score) -ForegroundColor Red
+            $_.Hits | ForEach-Object { Write-Host ("    via: [{0}] {1}" -f $_.Severity, $_.Check) -ForegroundColor DarkRed }
+            Write-Host ("    >> {0}" -f $_.Tool) -ForegroundColor DarkYellow
+        }
+        Write-Host ""
+        Write-Host "  $line" -ForegroundColor DarkCyan
+    }
+}
+
 # Proximos passos
 if ($script:CountCrit -gt 0 -or $script:CountHigh -gt 0) {
     Write-Host "  PROXIMOS PASSOS RECOMENDADOS:" -ForegroundColor Cyan
@@ -2597,8 +2909,49 @@ if ($script:CountCrit -gt 0 -or $script:CountHigh -gt 0) {
 Write-Host "  $line" -ForegroundColor DarkCyan
 Write-Host ""
 
+# ─── COMPARE MODE ─────────────────────────────────────────────────────────────
+if ($Compare -ne "" -and (Test-Path $Compare -ErrorAction SilentlyContinue)) {
+    Write-Host ""
+    Write-Host "  $line" -ForegroundColor DarkCyan
+    Write-Host "  COMPARE — diff com: $Compare" -ForegroundColor Cyan
+    Write-Host "  $line" -ForegroundColor DarkCyan
+    try {
+        $prev = Get-Content $Compare -ErrorAction Stop | ConvertFrom-Json
+        $prevKeys = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+        $prev | ForEach-Object { $prevKeys.Add("$($_.Section)|$($_.Check)|$($_.Message)") | Out-Null }
+
+        $currKeys = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+        $script:Findings | ForEach-Object { $currKeys.Add("$($_.Section)|$($_.Check)|$($_.Message)") | Out-Null }
+
+        $newFindings  = $script:Findings | Where-Object { -not $prevKeys.Contains("$($_.Section)|$($_.Check)|$($_.Message)") }
+        $fixedFindings = $prev | Where-Object { -not $currKeys.Contains("$($_.Section)|$($_.Check)|$($_.Message)") }
+
+        Write-Host ""
+        if ($newFindings.Count -gt 0) {
+            Write-Host ("  [+] {0} finding(s) NOVOS (nao estavam no baseline):" -f $newFindings.Count) -ForegroundColor Red
+            $newFindings | ForEach-Object {
+                $col = if ($_.Severity -eq "CRITICAL") { "Red" } elseif ($_.Severity -eq "HIGH") { "Yellow" } else { "Magenta" }
+                Write-Host ("    + [{0}] {1} — {2}" -f $_.Severity, $_.Check, $_.Message) -ForegroundColor $col
+            }
+        } else { Write-Host "  [+] Nenhum finding novo." -ForegroundColor Green }
+
+        Write-Host ""
+        if ($fixedFindings.Count -gt 0) {
+            Write-Host ("  [-] {0} finding(s) CORRIGIDOS (presentes no baseline, ausentes agora):" -f $fixedFindings.Count) -ForegroundColor Green
+            $fixedFindings | ForEach-Object {
+                Write-Host ("    - [{0}] {1} — {2}" -f $_.Severity, $_.Check, $_.Message) -ForegroundColor DarkGreen
+            }
+        } else { Write-Host "  [-] Nenhum finding corrigido." -ForegroundColor DarkYellow }
+        Write-Host ""
+    } catch { Write-Host "  Erro ao processar baseline: $_" -ForegroundColor Red }
+    Write-Host "  $line" -ForegroundColor DarkCyan
+    Write-Host ""
+} elseif ($Compare -ne "") {
+    Write-Warning "PEagle: -Compare '$Compare' nao encontrado."
+}
+
 # ─── SAIDA ESTRUTURADA ───────────────────────────────────────────────────────
-if ($OutputFormat -eq "Json" -or $OutputFormat -eq "Csv") {
+if ($OutputFormat -in @("Json","Csv","Html")) {
     $data = $script:Findings | ForEach-Object {
         [PSCustomObject]@{
             Severity  = $_.Severity
@@ -2621,6 +2974,102 @@ if ($OutputFormat -eq "Json" -or $OutputFormat -eq "Csv") {
             Set-RestrictiveAcl $OutputFile
             Write-Host "  CSV: $OutputFile" -ForegroundColor Green
         } else { $data | ConvertTo-Csv -NoTypeInformation }
+    } elseif ($OutputFormat -eq "Html") {
+        $scanDate = Get-Date -Format 'yyyy-MM-dd HH:mm:ss'
+        $host_    = $env:COMPUTERNAME
+        $user_    = $env:USERNAME
+        $rows     = $data | ForEach-Object {
+            $sevColor = switch ($_.Severity) {
+                "CRITICAL" { "#c0392b" } "HIGH" { "#e67e22" } "MEDIUM" { "#8e44ad" } default { "#2c3e50" }
+            }
+            $msgEsc = [System.Web.HttpUtility]::HtmlEncode($_.Message)
+            "<tr class='sev-$($_.Severity.ToLower())'>
+              <td><span class='badge' style='background:$sevColor'>$($_.Severity)</span></td>
+              <td>$([System.Web.HttpUtility]::HtmlEncode($_.Section))</td>
+              <td>$([System.Web.HttpUtility]::HtmlEncode($_.Check))</td>
+              <td class='msg'>$msgEsc</td>
+              <td>$($_.Timestamp.Substring(0,[math]::Min(19,$_.Timestamp.Length)))</td>
+            </tr>"
+        }
+        $critCount = ($data | Where-Object { $_.Severity -eq "CRITICAL" }).Count
+        $highCount = ($data | Where-Object { $_.Severity -eq "HIGH"     }).Count
+        $medCount  = ($data | Where-Object { $_.Severity -eq "MEDIUM"   }).Count
+        $html = @"
+<!DOCTYPE html><html lang="pt-BR"><head>
+<meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>PEagle Report — $host_</title>
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+body{font-family:'Segoe UI',Arial,sans-serif;background:#0d1117;color:#c9d1d9;font-size:14px}
+header{background:#161b22;padding:20px 32px;border-bottom:1px solid #30363d}
+header h1{color:#58a6ff;font-size:22px;letter-spacing:.5px}
+header p{color:#8b949e;font-size:12px;margin-top:4px}
+.summary{display:flex;gap:16px;padding:20px 32px;background:#0d1117}
+.card{background:#161b22;border:1px solid #30363d;border-radius:8px;padding:16px 24px;min-width:120px;text-align:center}
+.card .num{font-size:36px;font-weight:700}
+.card .lbl{font-size:11px;color:#8b949e;text-transform:uppercase;letter-spacing:1px;margin-top:4px}
+.crit .num{color:#c0392b} .high .num{color:#e67e22} .med .num{color:#8e44ad} .tot .num{color:#58a6ff}
+.toolbar{padding:12px 32px;background:#161b22;border-bottom:1px solid #30363d;display:flex;gap:12px;flex-wrap:wrap}
+.toolbar input{background:#0d1117;border:1px solid #30363d;border-radius:6px;color:#c9d1d9;padding:6px 12px;font-size:13px;width:280px}
+.toolbar input:focus{outline:none;border-color:#58a6ff}
+.btn{background:#21262d;border:1px solid #30363d;border-radius:6px;color:#c9d1d9;padding:6px 14px;cursor:pointer;font-size:12px}
+.btn.active{background:#1f6feb;border-color:#1f6feb;color:#fff}
+table{width:100%;border-collapse:collapse;font-size:13px}
+th{background:#161b22;color:#8b949e;text-align:left;padding:10px 16px;position:sticky;top:0;border-bottom:2px solid #30363d;font-weight:600;text-transform:uppercase;font-size:11px;letter-spacing:.5px}
+td{padding:9px 16px;border-bottom:1px solid #21262d;vertical-align:top}
+tr:hover td{background:#161b22}
+.badge{display:inline-block;padding:2px 8px;border-radius:4px;font-size:11px;font-weight:700;color:#fff;letter-spacing:.5px}
+.msg{max-width:460px;word-break:break-word;color:#e6edf3}
+.hidden{display:none}
+.container{padding:0 0 40px}
+</style></head><body>
+<header>
+  <h1>🦅 PEagle v2.5 — Privilege Escalation Report</h1>
+  <p>Host: <strong>$host_</strong> &nbsp;|&nbsp; User: <strong>$user_</strong> &nbsp;|&nbsp; Scan: $scanDate</p>
+</header>
+<div class="summary">
+  <div class="card crit"><div class="num">$critCount</div><div class="lbl">Critical</div></div>
+  <div class="card high"><div class="num">$highCount</div><div class="lbl">High</div></div>
+  <div class="card med"><div class="num">$medCount</div><div class="lbl">Medium</div></div>
+  <div class="card tot"><div class="num">$($critCount+$highCount+$medCount)</div><div class="lbl">Total</div></div>
+</div>
+<div class="toolbar">
+  <input type="text" id="search" placeholder="Filtrar mensagem / check / secao..." oninput="filter()">
+  <button class="btn" onclick="filterSev('')" id="btn-all">Todos</button>
+  <button class="btn" onclick="filterSev('critical')" id="btn-critical">Critical</button>
+  <button class="btn" onclick="filterSev('high')" id="btn-high">High</button>
+  <button class="btn" onclick="filterSev('medium')" id="btn-medium">Medium</button>
+</div>
+<div class="container">
+<table id="tbl">
+<thead><tr><th>Sev</th><th>Secao</th><th>Check</th><th>Mensagem</th><th>Timestamp</th></tr></thead>
+<tbody>
+$($rows -join "`n")
+</tbody></table></div>
+<script>
+var activeSev='';
+function filterSev(s){
+  activeSev=s;
+  document.querySelectorAll('.btn').forEach(b=>b.classList.remove('active'));
+  document.getElementById('btn-'+(s||'all')).classList.add('active');
+  filter();
+}
+function filter(){
+  var q=document.getElementById('search').value.toLowerCase();
+  document.querySelectorAll('#tbl tbody tr').forEach(function(r){
+    var txt=r.innerText.toLowerCase();
+    var sevOk=!activeSev||r.classList.contains('sev-'+activeSev);
+    r.classList.toggle('hidden',!(sevOk&&(!q||txt.includes(q))));
+  });
+}
+document.getElementById('btn-all').classList.add('active');
+</script></body></html>
+"@
+        if ($OutputFile -ne "") {
+            $html | Out-File -FilePath $OutputFile -Encoding UTF8
+            Set-RestrictiveAcl $OutputFile
+            Write-Host "  HTML: $OutputFile" -ForegroundColor Green
+        } else { $html }
     }
 } elseif ($OutputFile -ne "") {
     try { Stop-Transcript | Out-Null } catch {}
