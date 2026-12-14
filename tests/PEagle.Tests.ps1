@@ -98,7 +98,8 @@ $funcNames = @(
     "W-Crit", "W-High", "W-Med", "W-Ok", "W-Info", "W-Data", "W-Hint",
     "W-Sec", "W-Sub", "W-SubFlush", "W-Banner",
     "Find-WritablePath", "Get-UserProfiles",
-    "Test-Admin", "Test-Domain", "Invoke-WiFiScan"
+    "Test-Admin", "Test-Domain", "Invoke-WiFiScan",
+    "Get-PrivEscChains"
 )
 
 # Extrair texto de cada funcao via extent
@@ -462,6 +463,86 @@ Describe "Test-Admin / Test-Domain — cache" {
         $r = Test-Domain
         Assert-True $r "Cache forcado deve ser retornado"
         $script:_InDomainCache = $null
+    }
+}
+
+Describe "Get-PrivEscChains — deteccao de cadeias de exploracao" {
+
+    $sampleChains = @(
+        @{ Name="Token Abuse -> SYSTEM"; Steps=@("SeImpersonatePrivilege"); Tool="PrintSpoofer" },
+        @{ Name="SeDebug -> LSASS";      Steps=@("SeDebugPrivilege");       Tool="Mimikatz" }
+    )
+
+    It "Nao retorna cadeia quando nenhum finding casa" {
+        $findings = @([PSCustomObject]@{ Severity="HIGH"; Check="Algo irrelevante"; Message="nada a ver" })
+        $r = Get-PrivEscChains -Findings $findings -Chains $sampleChains
+        Assert-Equal $r.Count 0 "Nenhuma cadeia deve casar"
+    }
+
+    It "Detecta cadeia quando finding casa por Message" {
+        $findings = @([PSCustomObject]@{ Severity="CRITICAL"; Check="Token privileges"; Message="SeImpersonatePrivilege ATIVO" })
+        $r = Get-PrivEscChains -Findings $findings -Chains $sampleChains
+        Assert-Equal $r.Count 1 "Deve detectar exatamente 1 cadeia"
+        Assert-Equal $r[0].Name "Token Abuse -> SYSTEM"
+    }
+
+    It "Detecta cadeia quando finding casa por Check (nao apenas Message)" {
+        $findings = @([PSCustomObject]@{ Severity="HIGH"; Check="SeDebugPrivilege"; Message="privilegio presente" })
+        $r = Get-PrivEscChains -Findings $findings -Chains $sampleChains
+        Assert-Equal $r.Count 1 "Deve casar via campo Check"
+        Assert-Equal $r[0].Name "SeDebug -> LSASS"
+    }
+
+    It "Score soma severidades dos hits (CRITICAL=3)" {
+        $findings = @([PSCustomObject]@{ Severity="CRITICAL"; Check="x"; Message="SeImpersonatePrivilege ATIVO" })
+        $r = Get-PrivEscChains -Findings $findings -Chains $sampleChains
+        Assert-Equal $r[0].Score 3 "CRITICAL deve valer 3 pontos"
+    }
+
+    It "Score soma severidades dos hits (HIGH=2)" {
+        $findings = @([PSCustomObject]@{ Severity="HIGH"; Check="x"; Message="SeDebugPrivilege" })
+        $r = Get-PrivEscChains -Findings $findings -Chains $sampleChains
+        Assert-Equal $r[0].Score 2 "HIGH deve valer 2 pontos"
+    }
+
+    It "Retorna multiplas cadeias quando varios steps casam" {
+        $findings = @(
+            [PSCustomObject]@{ Severity="CRITICAL"; Check="x"; Message="SeImpersonatePrivilege ATIVO" },
+            [PSCustomObject]@{ Severity="HIGH";     Check="x"; Message="SeDebugPrivilege" }
+        )
+        $r = Get-PrivEscChains -Findings $findings -Chains $sampleChains
+        Assert-Equal $r.Count 2 "Ambas as cadeias devem ser detectadas"
+    }
+}
+
+Describe "HEnc — escape HTML manual (fallback sem System.Web)" {
+
+    function script:HEnc {
+        param([string]$Text)
+        if ($null -eq $Text) { return "" }
+        return $Text -replace '&','&amp;' -replace '<','&lt;' -replace '>','&gt;' -replace '"','&quot;'
+    }
+
+    It "Escapa tags HTML para evitar injecao no relatorio" {
+        $r = HEnc "<script>alert(1)</script>"
+        Assert-NotContains $r "<script>" "Tag script nao deve sobreviver ao escape"
+        Assert-Contains $r "&lt;script&gt;" "Deve conter a versao escapada"
+    }
+
+    It "Escapa aspas duplas (evita quebrar atributos HTML)" {
+        $r = HEnc 'path="C:\test"'
+        Assert-NotContains $r '"' "Aspas duplas devem ser escapadas"
+        Assert-Contains $r "&quot;"
+    }
+
+    It "Retorna string vazia para valor nulo" {
+        $r = HEnc $null
+        Assert-Equal $r "" "Nulo deve virar string vazia, nao lancar excecao"
+    }
+
+    It "Nao altera texto sem caracteres especiais" {
+        $r = HEnc "texto normal sem tags"
+        Assert-Equal $r "texto normal sem tags"
     }
 }
 

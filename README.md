@@ -363,7 +363,7 @@ Cadeias detectadas (score = soma de severidades dos nós):
 pwsh -File tests/PEagle.Tests.ps1
 ```
 
-**37 testes passando, 1 skip** (ReadOnly em Linux como root — válido em Windows):
+**47 testes passando, 1 skip** (ReadOnly em Linux como root — válido em Windows):
 
 | Suite | Testes | O que valida |
 |-------|--------|-------------|
@@ -376,8 +376,10 @@ pwsh -File tests/PEagle.Tests.ps1
 | PATH phantom | 2 | Detecta dir inexistente vs. existente |
 | W-Data | 2 | Truncamento em 120 chars |
 | Test-Admin/Test-Domain | 4 | Cache e comportamento sem Windows |
+| Get-PrivEscChains | 6 | Matching por Message/Check, score por severidade, múltiplas cadeias |
+| HEnc (escape HTML) | 4 | Escapa tags/aspas, nulo seguro, texto normal preservado |
 | Findings JSON | 2 | 5 campos obrigatórios, serialização JSON válida |
-| **Total** | **37** | 1 skip esperado (root Linux + ReadOnly) |
+| **Total** | **47** | 1 skip esperado (root Linux + ReadOnly) |
 
 ---
 
@@ -431,7 +433,9 @@ PEagle.ps1
 - **`-OutputFormat Html`** — relatório dark theme com filtros JS inline, zero dependências
 - 6 correções de qualidade (round 6): `Get-Content` sem ErrorAction, `DirectorySearcher` ESC13 sem Dispose, Firefox sem ErrorAction
 - 2 novos testes: Base64 composto em Protect-SensitiveValue, arquivo exclusivo em Find-WritablePath
-- **37/38 testes passando** (1 skip esperado)
+- **Round 7**: `Add-Type -AssemblyName System.Web` ausente no output HTML (lançava "Unable to find type"), com fallback manual de escape; título do relatório HTML hardcoded em v2.5; bind ADSI do LAPS sem try/catch por lookup (confundia "não instalado" com erro); `Get-PrivEscChains` extraída como função pura e testável
+- 10 novos testes: `Get-PrivEscChains` (6) e escape HTML `HEnc` (4)
+- **47/48 testes passando** (1 skip esperado)
 
 ### v2.5 (2026-12-09)
 - **7 correções round 4**: ACLs AD `Dispose()`, cache `$script:_CsInfo` em VM detection, SYSVOL `-ErrorAction`, `whoami /all` filtro por SID, PATH phantom directories, sort via hashtable, `Start-Transcript -Append`

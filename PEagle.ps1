@@ -90,7 +90,7 @@
     Data    : 2026-12-13
     Requer  : PowerShell 5.1+ (PS7 recomendado)
     Privs   : Usuario comum (checks privilegiados sao pulados automaticamente)
-    Testes  : pwsh tests/PEagle.Tests.ps1  (37 pass, 1 skip esperado)
+    Testes  : pwsh tests/PEagle.Tests.ps1  (47 pass, 1 skip esperado)
 #>
 param(
     [ValidateSet("All","System","Network","Services","Creds","AD","ADCS","Containers","Modern","CVE","Cloud")]
@@ -307,6 +307,31 @@ function W-Data {
     Write-Host ("         {0}" -f $t) -ForegroundColor DarkGray
 }
 function W-Hint { param([string]$msg) Write-Host ("         >> {0}" -f $msg) -ForegroundColor DarkRed }
+
+function Get-PrivEscChains {
+    # Casa cada regra de $Chains (Name/Steps/Tool) contra Message/Check dos findings.
+    # Score = soma de severidades dos nos que deram match. Extraida como funcao pura
+    # para ser testavel sem depender do fluxo de execucao do script inteiro.
+    param(
+        [Parameter(Mandatory)] [array]$Findings,
+        [Parameter(Mandatory)] [array]$Chains
+    )
+    $matched = @()
+    foreach ($chain in $Chains) {
+        $hits = @()
+        foreach ($step in $chain.Steps) {
+            $match = $Findings | Where-Object { $_.Message -match $step -or $_.Check -match $step }
+            if ($match) { $hits += $match | Select-Object -First 1 }
+        }
+        if ($hits.Count -gt 0) {
+            $score = ($hits | ForEach-Object {
+                switch ($_.Severity) { "CRITICAL"{3} "HIGH"{2} "MEDIUM"{1} default{0} }
+            } | Measure-Object -Sum).Sum
+            $matched += [PSCustomObject]@{ Name=$chain.Name; Score=$score; Tool=$chain.Tool; Hits=$hits }
+        }
+    }
+    return $matched
+}
 
 function Find-WritablePath {
     param([string]$Path)
@@ -2007,9 +2032,14 @@ function Invoke-ADChecks {
     W-Sub "LAPS — Local Administrator Password Solution"
     try {
         # LAPS v1: ms-Mcs-AdmPwdExpirationTime no schema; LAPS v2: msLAPS-PasswordExpirationTime
-        $schemaNC  = ([ADSI]"LDAP://RootDSE").schemaNamingContext[0]
-        $lapsV1    = ([ADSI]"LDAP://CN=ms-Mcs-AdmPwd,$schemaNC" ).distinguishedName
-        $lapsV2    = ([ADSI]"LDAP://CN=msLAPS-Password,$schemaNC").distinguishedName
+        # Bind ADSI lanca COMException se o objeto de schema nao existir — cada lookup
+        # tem try/catch proprio para nao confundir "LAPS ausente" com erro de conexao
+        $schemaNC = ([ADSI]"LDAP://RootDSE").schemaNamingContext[0]
+
+        $lapsV1 = $null
+        try { $lapsV1 = ([ADSI]"LDAP://CN=ms-Mcs-AdmPwd,$schemaNC").distinguishedName } catch {}
+        $lapsV2 = $null
+        try { $lapsV2 = ([ADSI]"LDAP://CN=msLAPS-Password,$schemaNC").distinguishedName } catch {}
 
         $hasLapsV1 = [bool]($lapsV1 -and $lapsV1 -ne "")
         $hasLapsV2 = [bool]($lapsV2 -and $lapsV2 -ne "")
@@ -2891,20 +2921,7 @@ if ($totalFindings -gt 0) {
         }
     )
 
-    $matchedChains = @()
-    foreach ($chain in $chains) {
-        $hits = @()
-        foreach ($step in $chain.Steps) {
-            $match = $script:Findings | Where-Object { $_.Message -match $step -or $_.Check -match $step }
-            if ($match) { $hits += $match | Select-Object -First 1 }
-        }
-        if ($hits.Count -gt 0) {
-            $score = ($hits | ForEach-Object {
-                switch ($_.Severity) { "CRITICAL"{3} "HIGH"{2} "MEDIUM"{1} default{0} }
-            } | Measure-Object -Sum).Sum
-            $matchedChains += [PSCustomObject]@{ Name=$chain.Name; Score=$score; Tool=$chain.Tool; Hits=$hits }
-        }
-    }
+    $matchedChains = Get-PrivEscChains -Findings $script:Findings -Chains $chains
 
     if ($matchedChains.Count -gt 0) {
         Write-Host ""
@@ -2999,6 +3016,21 @@ if ($OutputFormat -in @("Json","Csv","Html")) {
             Write-Host "  CSV: $OutputFile" -ForegroundColor Green
         } else { $data | ConvertTo-Csv -NoTypeInformation }
     } elseif ($OutputFormat -eq "Html") {
+        # System.Web nao eh carregado por padrao no processo powershell.exe/pwsh —
+        # sem o Add-Type, [System.Web.HttpUtility] lanca "Unable to find type". Com
+        # fallback manual caso o assembly nao exista no runtime (ex. PS Core minimo).
+        $hasHttpUtility = $false
+        try {
+            Add-Type -AssemblyName System.Web -ErrorAction Stop
+            $hasHttpUtility = $true
+        } catch {}
+        function script:HEnc {
+            param([string]$Text)
+            if ($null -eq $Text) { return "" }
+            if ($hasHttpUtility) { return [System.Web.HttpUtility]::HtmlEncode($Text) }
+            return $Text -replace '&','&amp;' -replace '<','&lt;' -replace '>','&gt;' -replace '"','&quot;'
+        }
+
         $scanDate = Get-Date -Format 'yyyy-MM-dd HH:mm:ss'
         $host_    = $env:COMPUTERNAME
         $user_    = $env:USERNAME
@@ -3006,11 +3038,11 @@ if ($OutputFormat -in @("Json","Csv","Html")) {
             $sevColor = switch ($_.Severity) {
                 "CRITICAL" { "#c0392b" } "HIGH" { "#e67e22" } "MEDIUM" { "#8e44ad" } default { "#2c3e50" }
             }
-            $msgEsc = [System.Web.HttpUtility]::HtmlEncode($_.Message)
+            $msgEsc = HEnc $_.Message
             "<tr class='sev-$($_.Severity.ToLower())'>
               <td><span class='badge' style='background:$sevColor'>$($_.Severity)</span></td>
-              <td>$([System.Web.HttpUtility]::HtmlEncode($_.Section))</td>
-              <td>$([System.Web.HttpUtility]::HtmlEncode($_.Check))</td>
+              <td>$(HEnc $_.Section)</td>
+              <td>$(HEnc $_.Check)</td>
               <td class='msg'>$msgEsc</td>
               <td>$($_.Timestamp.Substring(0,[math]::Min(19,$_.Timestamp.Length)))</td>
             </tr>"
@@ -3048,7 +3080,7 @@ tr:hover td{background:#161b22}
 .container{padding:0 0 40px}
 </style></head><body>
 <header>
-  <h1>🦅 PEagle v2.5 — Privilege Escalation Report</h1>
+  <h1>🦅 PEagle v2.6 — Privilege Escalation Report</h1>
   <p>Host: <strong>$host_</strong> &nbsp;|&nbsp; User: <strong>$user_</strong> &nbsp;|&nbsp; Scan: $scanDate</p>
 </header>
 <div class="summary">
