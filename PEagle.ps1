@@ -6,34 +6,48 @@
 .DESCRIPTION
     Script de enumeracao de privilege escalation para ambientes Windows.
     Cobre sistema, rede, servicos, credenciais, AD, ADCS (ESC1-ESC17), containers,
-    checks modernos (tokens, pipes, UAC) e 38 CVEs (2019-2026).
+    checks modernos (tokens, pipes, UAC), 38 CVEs (2019-2026) e cloud (AWS/Azure/GCP).
 
     MODULOS:
-      System      — OS, usuarios, processos, AV/EDR, LSA, WDigest, software
-      Network     — interfaces, rotas, portas abertas, shares, DNS, ARP
-      Services    — servicos com paths graváveis, tasks agendadas, AlwaysInstallElevated
+      System      — OS, usuarios, processos, AV/EDR, LSA, WDigest, software,
+                    variaveis de ambiente sensiveis
+      Network     — interfaces, rotas, portas abertas, shares, DNS, ARP,
+                    LLMNR/NBT-NS/mDNS (relay NTLM)
+      Services    — servicos com paths graváveis, tasks agendadas, AlwaysInstallElevated,
+                    PATH phantom directories, DLL hijacking
       Creds       — PS History, Credential Manager, DPAPI, SAM/SYSTEM, SSH keys,
-                    tokens Teams/Slack/Outlook, cookies de browser, AWS/Git creds
-      ADCS        — ESC1-ESC17 via LDAP DirectorySearcher
-      AD          — Kerberoasting, ACL, delegacao, AdminSDHolder, contas privilegiadas
+                    tokens Teams/Slack/Outlook, cookies de browser, AWS/Git creds, WiFi
+      ADCS        — ESC1-ESC17 via LDAP DirectorySearcher (Dispose em todos os Searchers)
+      AD          — Kerberoasting, ASREPRoasting, ACL, delegacao, AdminSDHolder,
+                    GPO cpassword, MachineAccountQuota, LAPS v1/v2, AD Tiering
       Containers  — Docker, WSL2, Hyper-V, namespace escapes
-      Modern      — Defender exclusoes, Token privileges, WMI subscriptions,
-                    AppLocker, COM objects, Named Pipes, UAC, grupos privilegiados
-      CVE         — 38 CVEs com validacao de OS build (BlueKeep, SMBGhost, Zerologon,
-                    PrintNightmare, HiveNightmare, Follina, noPac, Certifried, MSMQ,
-                    AFD.sys, CLFS EoP, Hyper-V VSP, MMC bypass e outros 2019-2026)
-      Cloud       — AWS/Azure/GCP: env vars, CLI creds, IMDS, Terraform state
+      Modern      — Defender exclusoes, 12 Token privileges com exploits,
+                    WMI subscriptions, AppLocker, COM objects, Named Pipes, UAC
+      CVE         — 38 CVEs com validacao de OS build (2019-2026): BlueKeep, SMBGhost,
+                    Zerologon, PrintNightmare, HiveNightmare, Follina, noPac, Certifried,
+                    MSMQ, AFD.sys, CLFS EoP, Hyper-V VSP, MMC bypass e outros
+      Cloud       — AWS/Azure/GCP: env vars, CLI credentials, IMDS sem IMDSv2,
+                    Terraform tfstate/tfvars, Pulumi credentials
       All         — Todos os modulos em sequencia (contadores unificados)
 
     PARAMETROS:
-      -Module       System|Network|Services|Creds|AD|ADCS|Containers|Modern|CVE|All
-      -OutputFile   Caminho para arquivo de saida
-      -OutputFormat Text|Json|Csv  (Text = transcript, Json/Csv = findings estruturados)
+      -Module       System|Network|Services|Creds|AD|ADCS|Containers|Modern|CVE|Cloud|All
+      -OutputFile   Caminho local para arquivo de saida (UNC e symlinks bloqueados)
+      -OutputFormat Text|Json|Csv|Html
+                      Text  = transcript completo (Start-Transcript)
+                      Json  = findings estruturados com Timestamp ISO 8601
+                      Csv   = findings em CSV
+                      Html  = relatorio interativo dark theme, filtros JS inline
       -Fast         Pula checks lentos (COM 300 amostras, enum completa de software)
-    -Compare      Caminho para JSON anterior — imprime diff de findings (novo vs corrigido)
-    -OutputFormat Html — relatorio HTML interativo com filtros por severidade/secao
+      -Compare      Caminho para JSON de execucao anterior — imprime diff colorido
+                    (findings novos [+] e corrigidos [-])
 
-    SAIDA JSON/CSV inclui: Severity, Section, Check, Message, Timestamp (ISO 8601)
+    SAIDA ESTRUTURADA (Json/Csv/Html) inclui campos:
+      Severity, Section, Check, Message, Timestamp
+
+    PRIVESC-PATH (exibido automaticamente apos resumo executivo):
+      Detecta cadeias de exploracao nos findings — ex. SeImpersonatePrivilege -> SYSTEM
+      com tool sugerido (PrintSpoofer, GodPotato, Mimikatz, etc.)
 
     SEVERIDADES:
       [CRIT]  Exploracao imediata — privesc direto
@@ -49,8 +63,14 @@
     # Scan completo com export JSON
     powershell -ep bypass -File PEagle.ps1 -OutputFormat Json -OutputFile C:\out.json
 
+    # Relatorio HTML interativo
+    powershell -ep bypass -File PEagle.ps1 -OutputFormat Html -OutputFile C:\report.html
+
     # Apenas CVEs (rapido)
     powershell -ep bypass -File PEagle.ps1 -Module CVE
+
+    # Apenas credenciais cloud
+    powershell -ep bypass -File PEagle.ps1 -Module Cloud
 
     # Scan rapido sem checks lentos
     powershell -ep bypass -File PEagle.ps1 -Fast
@@ -61,12 +81,16 @@
     # Credenciais em CSV
     powershell -ep bypass -File PEagle.ps1 -Module Creds -OutputFormat Csv -OutputFile C:\creds.csv
 
+    # Diff com baseline anterior (detecta regressoes ou melhorias)
+    powershell -ep bypass -File PEagle.ps1 -OutputFormat Json -OutputFile C:\now.json
+    powershell -ep bypass -File PEagle.ps1 -Compare C:\baseline.json
+
 .NOTES
     Versao  : 2.6
     Data    : 2026-12-13
     Requer  : PowerShell 5.1+ (PS7 recomendado)
     Privs   : Usuario comum (checks privilegiados sao pulados automaticamente)
-    Lab     : docker run --rm peagle-lab  (144 testes, 0 falhas)
+    Testes  : pwsh tests/PEagle.Tests.ps1  (37 pass, 1 skip esperado)
 #>
 param(
     [ValidateSet("All","System","Network","Services","Creds","AD","ADCS","Containers","Modern","CVE","Cloud")]
