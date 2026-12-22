@@ -832,12 +832,14 @@ function Invoke-NetworkChecks {
             if ($parts.Count -ge 5) {
                 $localAddr = $parts[1]
                 # Formato: Proto  LocalAddr  ForeignAddr  State  PID
-                $pid      = $parts[-1]   # PID esta sempre na ultima coluna do netstat
-                $procName = if ($procMap.ContainsKey($pid)) { $procMap[$pid] } else { "N/A" }
+                # $pid colide com a variavel automatica read-only $PID (nomes de variavel
+                # no PowerShell sao case-insensitive) — usar $portPid para nao ser ignorado
+                $portPid  = $parts[-1]   # PID esta sempre na ultima coluna do netstat
+                $procName = if ($procMap.ContainsKey($portPid)) { $procMap[$portPid] } else { "N/A" }
                 # Portas internas (127.0.0.1) com nome de processo
                 $highlight = $localAddr -match "127\.0\.0\.1"
-                if ($highlight) { W-Med "LOCAL  $($localAddr.PadRight(25)) PID $($pid.PadLeft(6))  $procName" }
-                else             { W-Data "       $($localAddr.PadRight(25)) PID $($pid.PadLeft(6))  $procName" }
+                if ($highlight) { W-Med "LOCAL  $($localAddr.PadRight(25)) PID $($portPid.PadLeft(6))  $procName" }
+                else             { W-Data "       $($localAddr.PadRight(25)) PID $($portPid.PadLeft(6))  $procName" }
             }
         }
     } catch { $netstatOut | ForEach-Object { W-Data $_ } }
@@ -2639,7 +2641,7 @@ function Invoke-CVEChecks {
 
     W-Sub "Resumo de patches"
     Write-Host ""
-    Write-Host ("  [INFO] Hotfixes instalados: {0} | Build OS: {1}" -f $hotfixes.Count, $osBuild) -ForegroundColor DarkGray
+    Write-Host ("  [INFO] Hotfixes instalados: {0} | Build OS: {1}" -f $script:_HotFixObjs.Count, $osBuild) -ForegroundColor DarkGray
 }
 
 # ─── MODULO: CLOUD ───────────────────────────────────────────────────────────
@@ -2896,7 +2898,7 @@ if ($totalFindings -gt 0) {
         },
         @{
             Name  = "Servico gravavel → substituicao de binario → SYSTEM"
-            Steps = @("servico.*path gravavel","servico.*unquoted")
+            Steps = @("servico.*binario gravavel","servico.*unquoted")
             Tool  = "sc stop <svc> ; copy payload.exe <path> ; sc start <svc>"
         },
         @{
