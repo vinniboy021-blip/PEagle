@@ -422,6 +422,12 @@ PEagle.ps1
 
 ---
 
+## Licença
+
+Distribuído sob a [MIT License](LICENSE).
+
+---
+
 ## Changelog
 
 ### v2.6 (2026-12-13)
@@ -436,6 +442,8 @@ PEagle.ps1
 - **Round 7**: `Add-Type -AssemblyName System.Web` ausente no output HTML (lançava "Unable to find type"), com fallback manual de escape; título do relatório HTML hardcoded em v2.5; bind ADSI do LAPS sem try/catch por lookup (confundia "não instalado" com erro); `Get-PrivEscChains` extraída como função pura e testável
 - 10 novos testes: `Get-PrivEscChains` (6) e escape HTML `HEnc` (4)
 - **47/48 testes passando** (1 skip esperado)
+- **Round 8**: corrige colisão com a variável reservada `$PID` (quebrava o mapeamento porta→processo em `Invoke-NetworkChecks`), `$hotfixes.Count` indefinida no resumo do módulo CVE, e regex morta no PrivEsc-Path ("path gravavel" → "binario gravavel")
+- **Licença MIT** adicionada ([LICENSE](LICENSE))
 
 ### v2.5 (2026-12-09)
 - **7 correções round 4**: ACLs AD `Dispose()`, cache `$script:_CsInfo` em VM detection, SYSVOL `-ErrorAction`, `whoami /all` filtro por SID, PATH phantom directories, sort via hashtable, `Start-Transcript -Append`

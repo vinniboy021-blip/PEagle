@@ -91,6 +91,7 @@
     Requer  : PowerShell 5.1+ (PS7 recomendado)
     Privs   : Usuario comum (checks privilegiados sao pulados automaticamente)
     Testes  : pwsh tests/PEagle.Tests.ps1  (47 pass, 1 skip esperado)
+    Licenca : MIT (ver LICENSE)
 #>
 param(
     [ValidateSet("All","System","Network","Services","Creds","AD","ADCS","Containers","Modern","CVE","Cloud")]
