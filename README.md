@@ -11,8 +11,21 @@
   v2.6  |  Windows Privilege Escalation Enumeration
 ```
 
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+![PowerShell](https://img.shields.io/badge/PowerShell-5.1%2B-5391FE?logo=powershell&logoColor=white)
+![Dependencies](https://img.shields.io/badge/dependencies-zero-success)
+![Tests](https://img.shields.io/badge/tests-47%2F48%20passing-brightgreen)
+![CVEs](https://img.shields.io/badge/CVEs-38%20(2019--2026)-critical)
+
 Script PowerShell autossuficiente para enumeração de privilege escalation em Windows.
-Zero dependências externas — basta o `.ps1`.
+Zero dependências externas — basta o `.ps1`, roda offline, sem instalar nada de terceiros.
+
+> Uso autorizado apenas: pentests, CTFs, laboratórios próprios e pesquisa de segurança
+> com permissão explícita do responsável pelo ambiente.
+
+**Índice:** [Uso rápido](#uso-rápido) · [Parâmetros](#parâmetros) · [Módulos](#módulos) ·
+[Formato de saída](#formato-de-saída) · [Testes](#testes-funcionais) ·
+[Arquitetura](#arquitetura) · [Licença](#licença) · [Changelog](#changelog)
 
 ---
 
@@ -444,6 +457,7 @@ Distribuído sob a [MIT License](LICENSE).
 - **47/48 testes passando** (1 skip esperado)
 - **Round 8**: corrige colisão com a variável reservada `$PID` (quebrava o mapeamento porta→processo em `Invoke-NetworkChecks`), `$hotfixes.Count` indefinida no resumo do módulo CVE, e regex morta no PrivEsc-Path ("path gravavel" → "binario gravavel")
 - **Licença MIT** adicionada ([LICENSE](LICENSE))
+- Apresentação do repositório: badges (licença, PowerShell, dependências, testes, CVEs), índice navegável no README e descrição do GitHub atualizada (estava referenciando 18 CVEs / 132 testes de uma versão antiga)
 
 ### v2.5 (2026-12-09)
 - **7 correções round 4**: ACLs AD `Dispose()`, cache `$script:_CsInfo` em VM detection, SYSVOL `-ErrorAction`, `whoami /all` filtro por SID, PATH phantom directories, sort via hashtable, `Start-Transcript -Append`
