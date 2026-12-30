@@ -376,7 +376,7 @@ Cadeias detectadas (score = soma de severidades dos nós):
 pwsh -File tests/PEagle.Tests.ps1
 ```
 
-**47 testes passando, 1 skip** (ReadOnly em Linux como root — válido em Windows):
+**46 testes passando, 1 skip** (ReadOnly em Linux como root — válido em Windows):
 
 | Suite | Testes | O que valida |
 |-------|--------|-------------|
@@ -392,7 +392,7 @@ pwsh -File tests/PEagle.Tests.ps1
 | Get-PrivEscChains | 6 | Matching por Message/Check, score por severidade, múltiplas cadeias |
 | HEnc (escape HTML) | 4 | Escapa tags/aspas, nulo seguro, texto normal preservado |
 | Findings JSON | 2 | 5 campos obrigatórios, serialização JSON válida |
-| **Total** | **47** | 1 skip esperado (root Linux + ReadOnly) |
+| **Total** | **47** (46 pass + 1 skip) | 1 skip esperado (root Linux + ReadOnly) |
 
 ---
 
@@ -454,7 +454,8 @@ Distribuído sob a [MIT License](LICENSE).
 - 2 novos testes: Base64 composto em Protect-SensitiveValue, arquivo exclusivo em Find-WritablePath
 - **Round 7**: `Add-Type -AssemblyName System.Web` ausente no output HTML (lançava "Unable to find type"), com fallback manual de escape; título do relatório HTML hardcoded em v2.5; bind ADSI do LAPS sem try/catch por lookup (confundia "não instalado" com erro); `Get-PrivEscChains` extraída como função pura e testável
 - 10 novos testes: `Get-PrivEscChains` (6) e escape HTML `HEnc` (4)
-- **47/48 testes passando** (1 skip esperado)
+- **46/47 testes passando** (1 skip esperado)
+- **Round 9**: corrige harness de testes — o teste de arquivo ReadOnly era contado como PASS *e* SKIP ao mesmo tempo (um `return` antecipado não impedia a função `It` de registrar sucesso), inflando "47/48" quando só existem 47 testes distintos
 - **Round 8**: corrige colisão com a variável reservada `$PID` (quebrava o mapeamento porta→processo em `Invoke-NetworkChecks`), `$hotfixes.Count` indefinida no resumo do módulo CVE, e regex morta no PrivEsc-Path ("path gravavel" → "binario gravavel")
 - **Licença MIT** adicionada ([LICENSE](LICENSE))
 - Apresentação do repositório: badges (licença, PowerShell, dependências, testes, CVEs), índice navegável no README e descrição do GitHub atualizada (estava referenciando 18 CVEs / 132 testes de uma versão antiga)

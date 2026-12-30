@@ -90,7 +90,7 @@
     Data    : 2026-12-13
     Requer  : PowerShell 5.1+ (PS7 recomendado)
     Privs   : Usuario comum (checks privilegiados sao pulados automaticamente)
-    Testes  : pwsh tests/PEagle.Tests.ps1  (47 pass, 1 skip esperado)
+    Testes  : pwsh tests/PEagle.Tests.ps1  (46 pass, 1 skip esperado)
     Licenca : MIT (ver LICENSE)
 #>
 param(

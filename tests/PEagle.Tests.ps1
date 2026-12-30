@@ -16,14 +16,33 @@ $script:Passed  = 0
 $script:Failed  = 0
 $script:Skipped = 0
 $script:Results = [System.Collections.Generic.List[hashtable]]::new()
+$script:_SkipThisTest = $false
+$script:_SkipReason   = ""
+
+# Chamar dentro do corpo de um teste e depois `return` para marca-lo como SKIP
+# em vez de PASS/FAIL. Sem isso, um `return` antecipado e contado como sucesso
+# pela funcao It (nenhuma excecao foi lancada), e o teste acaba contado em dobro.
+function Skip-Test {
+    param([string]$Reason="")
+    $script:_SkipThisTest = $true
+    $script:_SkipReason   = $Reason
+}
 
 function It {
     param([string]$Name, [scriptblock]$Test)
+    $script:_SkipThisTest = $false
+    $script:_SkipReason   = ""
     try {
         & $Test
-        $script:Passed++
-        $script:Results.Add(@{ Status="PASS"; Name=$Name; Error="" })
-        Write-Host ("  [PASS] {0}" -f $Name) -ForegroundColor Green
+        if ($script:_SkipThisTest) {
+            $script:Skipped++
+            $script:Results.Add(@{ Status="SKIP"; Name=$Name; Error="" })
+            Write-Host ("  [SKIP] {0}{1}" -f $Name, $(if ($script:_SkipReason) { " — $($script:_SkipReason)" } else { "" })) -ForegroundColor DarkYellow
+        } else {
+            $script:Passed++
+            $script:Results.Add(@{ Status="PASS"; Name=$Name; Error="" })
+            Write-Host ("  [PASS] {0}" -f $Name) -ForegroundColor Green
+        }
     } catch {
         $script:Failed++
         $script:Results.Add(@{ Status="FAIL"; Name=$Name; Error=$_.ToString() })
@@ -308,8 +327,7 @@ Describe "Find-WritablePath — deteccao de diretorios gravaveis" {
         # Em Linux rodando como root, FileAttributes.ReadOnly nao impede escrita
         # (root ignora permissoes de arquivo). Teste e pulado neste ambiente.
         if ($IsLinux -and (id -u 2>/dev/null) -eq "0") {
-            $script:Skipped++
-            Write-Host ("  [SKIP] Arquivo readonly — root em Linux ignora ReadOnly flag") -ForegroundColor DarkYellow
+            Skip-Test "root em Linux ignora ReadOnly flag"
             return
         }
         $f = [System.IO.Path]::GetTempFileName()
